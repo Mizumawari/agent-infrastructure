@@ -245,11 +245,26 @@ def main(argv=None):
     p.add_argument("--require-access", action="store_true",
                    help="reject requests without a Cloudflare Access JWT header (tripwire for misrouted tunnels)")
     p.add_argument("--access-aud", help="expected Access application AUD tag (implies --require-access)")
+    p.add_argument("--access-mode", choices=("off", "require"), action="append", default=None,
+                   help="explicit Access tripwire mode: 'require' for Cloudflare Tunnel+Access, "
+                        "'off' for routes without Access (e.g. Tailscale Funnel; bearer token remains the "
+                        "authentication of record). Default: require when --require-access/--access-aud "
+                        "is given, otherwise off")
     a = p.parse_args(argv)
     if not 1 <= a.max_age <= a.max_age_cap <= 30 * 86400 or not 1 <= a.rpm <= 120 or not 1 <= a.unauth_rpm <= 600:
         p.error("invalid limits")
+    modes = set(a.access_mode or [])
+    if len(modes) > 1:
+        p.error("conflicting --access-mode values")
+    access_mode = modes.pop() if modes else None
+    if a.access_aud is not None and not a.access_aud:
+        p.error("--access-aud must not be empty")
+    if access_mode == "off" and (a.require_access or a.access_aud is not None):
+        p.error("--access-mode off conflicts with --require-access/--access-aud")
+    require_access = access_mode == "require" or a.require_access or bool(a.access_aud)
     server = Gateway(("127.0.0.1", a.port), a.root, load_clients(a.clients), a.max_age, a.rpm, a.clients,
-                     a.access_aud, a.require_access, a.max_concurrency, a.unauth_rpm, a.max_age_cap)
+                     a.access_aud, require_access, a.max_concurrency, a.unauth_rpm, a.max_age_cap)
+    print(json.dumps({"access_mode": "require" if require_access else "off", "port": a.port}), flush=True)
 
     def reload(*_):
         try:

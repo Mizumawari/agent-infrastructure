@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from agentinfra.gateway import MAX_BYTES, Gateway, access_claims, authenticate, read_export
+from agentinfra.gateway import MAX_BYTES, Gateway, access_claims, authenticate, main, read_export
 from agentinfra.store import Store
 from tools.export_status import build
 from tools.publish_export import publish, tripwire
@@ -130,6 +130,41 @@ class HTTP(unittest.TestCase):
         self.assertEqual(self.get("/v1/exports/nope")[0], 404)
         self.assertEqual(self.get("/v1/exports/status?x=1")[0], 200)
         self.assertEqual(self.get("/v1/exports/status", method="POST")[0], 405)
+
+    def test_access_mode_off(self):
+        # Funnel-style route: no Access header, bearer token is the authentication.
+        root = Path(self.tmp.name)
+        clients = {"dot": {"sha256": hashlib.sha256(TOKEN.encode()).hexdigest(), "exports": ["status"]}}
+        server = Gateway(("127.0.0.1", 0), root, clients, require_access=False)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+
+        def get(path, token=TOKEN):
+            h = {"Authorization": "Bearer " + token} if token else {}
+            req = urllib.request.Request(base + path, headers=h)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+
+        self.assertEqual(get("/v1/exports/status"), 200)
+        self.assertEqual(get("/v1/exports/status", token=None), 401)
+        self.assertEqual(get("/v1/exports/status", token="y" * 40), 401)
+
+    def test_access_mode_conflict(self):
+        with tempfile.TemporaryDirectory() as d:
+            clients = Path(d) / "clients.json"
+            clients.write_text(json.dumps(
+                {"dot": {"sha256": hashlib.sha256(TOKEN.encode()).hexdigest(), "exports": ["status"]}}))
+            for extra in (["--access-mode", "off", "--require-access"],
+                          ["--access-mode", "off", "--access-aud", "aud1"],
+                          ["--access-mode", "require", "--access-mode", "off"],
+                          ["--access-mode", "off", "--access-aud="]):
+                with self.assertRaises(SystemExit):
+                    main(["--root", d, "--clients", str(clients)] + extra)
 
     def test_access_tripwire(self):
         self.assertEqual(self.get("/health", access=False)[0], 401)

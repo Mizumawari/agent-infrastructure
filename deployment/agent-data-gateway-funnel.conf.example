@@ -1,0 +1,11 @@
+# systemd drop-in for the Tailscale Funnel interim route (no Cloudflare Access).
+# Install as /etc/systemd/system/agent-data-gateway.service.d/funnel.conf,
+# then: systemctl daemon-reload && systemctl restart agent-data-gateway
+# Funnel itself: tailscale funnel --bg --https=8443 http://127.0.0.1:8766
+# Rollback: tailscale funnel --https=8443 off; remove this drop-in; daemon-reload; restart.
+# The base unit keeps --require-access for the future Cloudflare Tunnel+Access
+# route; this drop-in restates ExecStart with the tripwire explicitly off.
+# Read-only exports only; the per-client bearer token remains the authentication.
+[Service]
+ExecStart=
+ExecStart=/usr/bin/python3 -m agentinfra.gateway --root /var/lib/agent-exports --clients /etc/agent-gateway/clients.json --access-mode off
