@@ -168,13 +168,36 @@ def host_metrics():
     return out
 
 
-def probe_file(path, max_age):
-    """Fresh if the file was modified within max_age seconds (e.g. a collector's health file)."""
+def _timestamp(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str):
+        from datetime import datetime
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    raise ValueError("not a timestamp")
+
+
+def probe_file(path, max_age, field=None):
+    """Fresh if the file is recent.
+
+    Without `field` the file mtime is used. Many health files (e.g.
+    market-data-factory's) are rewritten on *every* attempt, including
+    failures, so mtime only proves the writer is alive. With `field` (e.g.
+    "last_success") the JSON value — ISO 8601 or Unix seconds — must be
+    within max_age instead, which proves recent success.
+    """
     try:
-        age = time.time() - os.stat(path).st_mtime
+        if field is None:
+            age = time.time() - os.stat(path).st_mtime
+        else:
+            with open(path) as f:
+                ts = _timestamp(json.load(f).get(field))
+            age = time.time() - ts
     except OSError as e:
         return False, f"missing: {type(e).__name__}"
-    return age <= max_age, f"age {age:.0f}s"
+    except (ValueError, TypeError, AttributeError):
+        return False, f"invalid {field}"
+    return age <= max_age, f"{field or 'mtime'} age {age:.0f}s"
 
 
 def probe_url(url, timeout=5):

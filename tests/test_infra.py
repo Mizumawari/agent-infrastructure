@@ -1,6 +1,7 @@
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -255,6 +256,14 @@ class HTTPTests(unittest.TestCase):
         self.assertFalse(probe_file(p, 60)[0])
         p.write_text("{}")
         self.assertTrue(probe_file(p, 60)[0])
+        # mdf rewrites health on failure: fresh mtime, stale last_success
+        p.write_text('{"ok": false, "last_success": "2026-01-01T00:00:00+00:00"}')
+        self.assertTrue(probe_file(p, 60)[0])
+        self.assertFalse(probe_file(p, 60, "last_success")[0])
+        p.write_text('{"ok": true, "last_success": %f}' % time.time())
+        self.assertTrue(probe_file(p, 60, "last_success")[0])
+        p.write_text('{"last_success": null}')
+        self.assertFalse(probe_file(p, 60, "last_success")[0])
 
 
 if __name__ == "__main__":
