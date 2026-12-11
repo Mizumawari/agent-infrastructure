@@ -196,7 +196,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.server.unauth.permit("-"):
                 return self.respond(429, {"error": "rate_limited"})
             return self.respond(401, {"error": "access_required"})
-        name = authenticate(self.server.clients, self.headers.get("Authorization", ""))
+        # One snapshot per request: a SIGHUP reload swaps server.clients atomically,
+        # so authentication and authorization must both use the same map.
+        clients = self.server.clients
+        name = authenticate(clients, self.headers.get("Authorization", ""))
         if not name:
             if not self.server.unauth.permit("-"):
                 return self.respond(429, {"error": "rate_limited"})
@@ -207,12 +210,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             return self.respond(200, {"ok": True}, name)
         if path == "/v1/exports":
-            return self.respond(200, {"exports": self.server.clients[name]["exports"]}, name)
+            return self.respond(200, {"exports": clients[name]["exports"]}, name)
         prefix = "/v1/exports/"
         export = path[len(prefix):] if path.startswith(prefix) else ""
         if export not in EXPORTS:
             return self.respond(404, {"error": "not_found"}, name)
-        if export not in self.server.clients[name]["exports"]:
+        if export not in clients[name]["exports"]:
             return self.respond(403, {"error": "forbidden"}, name, export)
         try:
             data = read_export(self.server.root, export, self.server.max_age, max_age_cap=self.server.max_age_cap)
@@ -221,6 +224,9 @@ class Handler(BaseHTTPRequestHandler):
         return self.respond(200, data, name, export)
 
     def do_POST(self):
+        # Write methods are never authenticated, so they share the unauthenticated budget.
+        if not self.server.unauth.permit("-"):
+            return self.respond(429, {"error": "rate_limited"})
         return self.respond(405, {"error": "read_only"})
 
     do_PUT = do_PATCH = do_DELETE = do_POST

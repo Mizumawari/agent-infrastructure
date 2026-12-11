@@ -142,6 +142,28 @@ class HTTP(unittest.TestCase):
         bad = [self.get("/health", token="z" * 40)[0] for _ in range(4)]
         self.assertEqual(bad, [401, 401, 401, 429])
 
+    def test_write_methods_rate_limited(self):
+        codes = [self.get("/health", method=m)[0] for m in ("POST", "PUT", "PATCH", "DELETE")]
+        self.assertEqual(codes, [405, 405, 405, 429])
+        self.assertEqual(self.get("/health", token="z" * 40)[0], 429)  # shared bucket
+
+    def test_reload_between_auth_and_authz(self):
+        import agentinfra.gateway as gw
+        original = gw.authenticate
+
+        def auth_then_reload(clients, header):
+            result = original(clients, header)
+            self.server.clients = {"other": {"sha256": "0" * 64, "exports": []}}  # client removed
+            return result
+
+        initial = self.server.clients
+        gw.authenticate = auth_then_reload
+        self.addCleanup(setattr, gw, "authenticate", original)
+        for path in ("/v1/exports", "/v1/exports/status"):
+            self.server.clients = initial
+            self.assertEqual(self.get(path)[0], 200)
+        self.assertEqual(self.get("/v1/exports/status")[0], 401)  # next request sees the new map
+
     def test_slow_client_does_not_block(self):
         import socket
         s = socket.create_connection(self.server.server_address)  # sends nothing
