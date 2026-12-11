@@ -1,0 +1,454 @@
+"""SQLite state: service registry, leased job queue, event feed, API tokens.
+
+Single trusted operator group; per-agent tokens narrow what each agent may do
+but are not a multi-tenant security boundary. Store references, not secrets.
+"""
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import sqlite3
+import time
+from collections import namedtuple
+from contextlib import contextmanager
+from pathlib import Path
+
+SCHEMA_VERSION = 2
+MAX_SERVICES = 10_000
+MAX_JOBS = 100_000
+TERMINAL = ("done", "failed", "cancelled")
+JOB_STATES = ("queued", "leased") + TERMINAL
+SCOPES = ("read", "heartbeat", "submit", "work", "admin")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS services(
+ id TEXT PRIMARY KEY, host TEXT NOT NULL, kind TEXT NOT NULL,
+ ttl INTEGER NOT NULL, seen REAL NOT NULL, metrics TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS jobs(
+ id TEXT PRIMARY KEY, kind TEXT NOT NULL, ref TEXT NOT NULL,
+ priority INTEGER NOT NULL, status TEXT NOT NULL, attempts INTEGER DEFAULT 0,
+ max_attempts INTEGER NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
+ worker TEXT, lease TEXT, expires REAL, result TEXT);
+CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(status,kind,priority,created);
+CREATE TABLE IF NOT EXISTS job_events(
+ seq INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL, at REAL NOT NULL,
+ event TEXT NOT NULL, actor TEXT, attempt INTEGER, detail TEXT);
+CREATE INDEX IF NOT EXISTS job_events_job ON job_events(job_id,seq);
+CREATE TABLE IF NOT EXISTS events(
+ seq INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, type TEXT NOT NULL,
+ subject TEXT NOT NULL, dedup TEXT NOT NULL UNIQUE, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS events_at ON events(at);
+CREATE TABLE IF NOT EXISTS tokens(
+ name TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
+ kinds TEXT, created REAL NOT NULL, revoked REAL);
+"""
+
+
+class Conflict(Exception):
+    pass
+
+
+class Forbidden(Exception):
+    pass
+
+
+Principal = namedtuple("Principal", "name scopes kinds")
+ADMIN = Principal("admin", frozenset(SCOPES), None)
+
+
+# ---- validation -------------------------------------------------------------
+
+def ident(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", value):
+        raise ValueError("invalid identifier")
+    return value
+
+
+def bounded(value, lo, hi):
+    if type(value) is not int or not lo <= value <= hi:
+        raise ValueError("invalid integer")
+    return value
+
+
+def ref(value):
+    if not isinstance(value, str) or not 1 <= len(value) <= 2000:
+        raise ValueError("invalid reference")
+    return value
+
+
+def obj(value):
+    if not isinstance(value, dict):
+        raise ValueError("expected object")
+    return value
+
+
+# ---- authorization ----------------------------------------------------------
+
+def require(p, scope):
+    if "admin" not in p.scopes and scope not in p.scopes:
+        raise Forbidden(f"scope '{scope}' required")
+
+
+def require_owner(p, name):
+    """Non-admin principals may only act as themselves or `<principal>:<suffix>`."""
+    if "admin" not in p.scopes and name != p.name and not name.startswith(p.name + ":"):
+        raise Forbidden("identity not owned by token")
+
+
+def require_kind(p, kind):
+    if p.kinds is not None and "admin" not in p.scopes and kind not in p.kinds:
+        raise Forbidden("job kind not allowed for token")
+
+
+def token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+# ---- store ------------------------------------------------------------------
+
+class Store:
+    def __init__(self, path):
+        self.path = str(path)
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self._migrate()
+
+    def _connect(self):
+        db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=FULL")
+        return db
+
+    def _migrate(self):
+        db = self._connect()
+        try:
+            db.executescript(SCHEMA)
+            db.execute("BEGIN IMMEDIATE")
+            cols = {r["name"] for r in db.execute("PRAGMA table_info(services)")}
+            if "state" not in cols:
+                db.execute("ALTER TABLE services ADD COLUMN state TEXT NOT NULL DEFAULT 'fresh'")
+            cols = {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}
+            if "submitter" not in cols:
+                db.execute("ALTER TABLE jobs ADD COLUMN submitter TEXT")
+            db.execute("CREATE INDEX IF NOT EXISTS jobs_expiry ON jobs(status,expires)")
+            db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            db.execute("COMMIT")
+        finally:
+            db.close()
+
+    @contextmanager
+    def tx(self, write=True):
+        db = self._connect()
+        try:
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+        finally:
+            db.close()
+
+    # -- helpers --
+    @staticmethod
+    def _event(db, now, type_, subject, dedup, data):
+        db.execute("INSERT OR IGNORE INTO events(at,type,subject,dedup,data) VALUES(?,?,?,?,?)",
+                   (now, type_, subject, dedup, json.dumps(data, allow_nan=False)))
+
+    @staticmethod
+    def _job_event(db, job_id, now, event, actor=None, attempt=None, detail=None):
+        db.execute("INSERT INTO job_events(job_id,at,event,actor,attempt,detail) VALUES(?,?,?,?,?,?)",
+                   (job_id, now, event, actor, attempt, detail))
+
+    def _failed(self, db, now, row, reason):
+        self._event(db, now, "job.failed", row["id"], f"job.failed:{row['id']}",
+                    {"kind": row["kind"], "ref": row["ref"], "attempts": row["attempts"], "reason": reason})
+
+    def expire(self, db, now):
+        rows = db.execute("SELECT * FROM jobs WHERE status='leased' AND expires<=?", (now,)).fetchall()
+        for row in rows:
+            status = "failed" if row["attempts"] >= row["max_attempts"] else "queued"
+            db.execute("UPDATE jobs SET status=?,worker=NULL,lease=NULL,expires=NULL,updated=? WHERE id=?",
+                       (status, now, row["id"]))
+            self._job_event(db, row["id"], now, "lease_expired", row["worker"], row["attempts"], status)
+            if status == "failed":
+                self._failed(db, now, row, "lease expired on final attempt")
+        return len(rows)
+
+    def _check_lease(self, db, b, p, now):
+        key, worker, token = ident(b["id"]), ident(b["worker"]), ref(b["lease"])
+        require(p, "work")
+        require_owner(p, worker)
+        row = db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
+        if (not row or row["status"] != "leased" or row["worker"] != worker or row["expires"] <= now
+                or not hmac.compare_digest(row["lease"] or "", token)):
+            raise Conflict("lease expired or invalid")
+        return row
+
+    # -- services --
+    def heartbeat(self, b, p=ADMIN):
+        key, host, kind = ident(b["id"]), ident(b["host"]), ident(b["kind"])
+        require(p, "heartbeat")
+        require_owner(p, key)
+        ttl = bounded(b.get("ttl", 180), 10, 86400)
+        metrics = json.dumps(obj(b.get("metrics", {})), allow_nan=False)
+        if len(metrics) > 8192:
+            raise ValueError("metrics too large")
+        now = time.time()
+        with self.tx() as db:
+            old = db.execute("SELECT host,kind,state,seen,ttl FROM services WHERE id=?", (key,)).fetchone()
+            if old and (old["host"], old["kind"]) != (host, kind):
+                raise Conflict("service identity mismatch")
+            if not old:
+                if db.execute("SELECT COUNT(*) FROM services").fetchone()[0] >= MAX_SERVICES:
+                    raise Conflict("registry full")
+                self._event(db, now, "service.registered", key, f"service.registered:{key}", {"host": host, "kind": kind})
+            elif old["state"] == "stale" or now - old["seen"] > old["ttl"]:
+                if old["state"] != "stale":  # sweeper hadn't run yet; keep stale->recovered pairs
+                    self._event(db, now, "service.stale", key, f"service.stale:{key}:{old['seen']}",
+                                {"host": host, "kind": kind, "last_seen": old["seen"], "ttl": old["ttl"]})
+                self._event(db, now, "service.recovered", key, f"service.recovered:{key}:{now}",
+                            {"host": host, "kind": kind, "gap_s": round(now - old["seen"], 3)})
+            db.execute("""INSERT INTO services(id,host,kind,ttl,seen,metrics,state) VALUES(?,?,?,?,?,?,'fresh')
+                ON CONFLICT(id) DO UPDATE SET ttl=excluded.ttl,seen=excluded.seen,metrics=excluded.metrics,state='fresh'""",
+                       (key, host, kind, ttl, now, metrics))
+        return {"id": key, "seen": now}
+
+    def sweep(self, now=None):
+        """Mark stale services and expire leases. Safe to call often."""
+        now = now if now is not None else time.time()
+        with self.tx() as db:
+            rows = db.execute("SELECT * FROM services WHERE state='fresh' AND seen+ttl<?", (now,)).fetchall()
+            for r in rows:
+                db.execute("UPDATE services SET state='stale' WHERE id=?", (r["id"],))
+                self._event(db, now, "service.stale", r["id"], f"service.stale:{r['id']}:{r['seen']}",
+                            {"host": r["host"], "kind": r["kind"], "last_seen": r["seen"], "ttl": r["ttl"]})
+            expired = self.expire(db, now)
+        return {"stale": len(rows), "expired": expired}
+
+    # -- jobs --
+    def submit(self, b, p=ADMIN):
+        key, kind, target = ident(b["id"]), ident(b["kind"]), ref(b["ref"])
+        require(p, "submit")
+        require_kind(p, kind)
+        pri = bounded(b.get("priority", 0), -100, 100)
+        limit = bounded(b.get("max_attempts", 3), 1, 10)
+        now = time.time()
+        with self.tx() as db:
+            old = db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
+            if old:
+                if tuple(old[k] for k in ("kind", "ref", "priority", "max_attempts")) != (kind, target, pri, limit):
+                    raise Conflict("idempotency conflict")
+                return {"id": key, "status": old["status"], "duplicate": True}
+            if db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] >= MAX_JOBS:
+                raise Conflict("queue storage full")
+            db.execute("""INSERT INTO jobs(id,kind,ref,priority,status,max_attempts,created,updated,submitter)
+                VALUES(?,?,?,?,'queued',?,?,?,?)""", (key, kind, target, pri, limit, now, now, p.name))
+            self._job_event(db, key, now, "submitted", p.name)
+        return {"id": key, "status": "queued", "duplicate": False}
+
+    def claim(self, b, p=ADMIN):
+        worker, kind = ident(b["worker"]), ident(b["kind"])
+        require(p, "work")
+        require_owner(p, worker)
+        require_kind(p, kind)
+        duration = bounded(b.get("seconds", 300), 10, 3600)
+        now = time.time()
+        with self.tx() as db:
+            self.expire(db, now)
+            row = db.execute("SELECT * FROM jobs WHERE status='queued' AND kind=? ORDER BY priority DESC,created,id LIMIT 1",
+                             (kind,)).fetchone()
+            if not row:
+                return {"job": None}
+            token = secrets.token_urlsafe(24)
+            attempt = row["attempts"] + 1
+            db.execute("UPDATE jobs SET status='leased',worker=?,lease=?,expires=?,attempts=?,updated=? WHERE id=?",
+                       (worker, token, now + duration, attempt, now, row["id"]))
+            self._job_event(db, row["id"], now, "leased", worker, attempt)
+            return {"job": {"id": row["id"], "kind": kind, "ref": row["ref"], "lease": token,
+                            "expires": now + duration, "attempt": attempt, "max_attempts": row["max_attempts"]}}
+
+    def renew(self, b, p=ADMIN):
+        duration = bounded(b.get("seconds", 300), 10, 3600)
+        now = time.time()
+        with self.tx() as db:
+            row = self._check_lease(db, b, p, now)
+            db.execute("UPDATE jobs SET expires=?,updated=? WHERE id=?", (now + duration, now, row["id"]))
+            self._job_event(db, row["id"], now, "renewed", row["worker"], row["attempts"])
+        return {"id": row["id"], "expires": now + duration}
+
+    def finish(self, b, p=ADMIN):
+        status = b["status"]
+        if status not in ("done", "retry", "failed"):
+            raise ValueError("invalid outcome")
+        result = ref(b["result"])
+        now = time.time()
+        with self.tx() as db:
+            row = self._check_lease(db, b, p, now)
+            if status == "retry":
+                status = "queued" if row["attempts"] < row["max_attempts"] else "failed"
+            db.execute("UPDATE jobs SET status=?,result=?,worker=NULL,lease=NULL,expires=NULL,updated=? WHERE id=?",
+                       (status, result, now, row["id"]))
+            self._job_event(db, row["id"], now, "finished", row["worker"], row["attempts"], f"{b['status']}->{status}")
+            if status == "failed":
+                self._failed(db, now, row, f"worker reported {b['status']}")
+        return {"id": row["id"], "status": status}
+
+    def cancel(self, b, p=ADMIN):
+        key = ident(b["id"])
+        reason = ref(b.get("reason", "cancelled"))
+        require(p, "submit")
+        now = time.time()
+        with self.tx() as db:
+            row = db.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
+            if not row:
+                raise KeyError("not found")
+            if "admin" not in p.scopes and row["submitter"] != p.name:
+                raise Forbidden("only the submitter or admin may cancel")
+            if row["status"] in TERMINAL:
+                raise Conflict(f"job already {row['status']}")
+            db.execute("UPDATE jobs SET status='cancelled',result=?,worker=NULL,lease=NULL,expires=NULL,updated=? WHERE id=?",
+                       (reason, now, key))
+            self._job_event(db, key, now, "cancelled", p.name, row["attempts"], reason)
+        return {"id": key, "status": "cancelled"}
+
+    # -- reads --
+    def status(self, p=ADMIN):
+        require(p, "read")
+        now = time.time()
+        with self.tx(write=False) as db:
+            services = []
+            for row in db.execute("SELECT * FROM services ORDER BY id LIMIT 1000"):
+                d = dict(row)
+                d["metrics"] = json.loads(d["metrics"])
+                d["fresh"] = now - d["seen"] <= d["ttl"]
+                services.append(d)
+            counts = {r[0]: r[1] for r in db.execute("SELECT status,COUNT(*) FROM jobs GROUP BY status")}
+            overdue = db.execute("SELECT COUNT(*) FROM jobs WHERE status='leased' AND expires<=?", (now,)).fetchone()[0]
+            return {"server_time": now, "services": services,
+                    "service_count": db.execute("SELECT COUNT(*) FROM services").fetchone()[0],
+                    "stale_count": sum(not s["fresh"] for s in services),
+                    "jobs": counts, "leases_overdue": overdue,
+                    "last_event_seq": db.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]}
+
+    def job(self, key, p=ADMIN):
+        require(p, "read")
+        with self.tx(write=False) as db:
+            row = db.execute("""SELECT id,kind,ref,status,attempts,max_attempts,priority,created,updated,
+                worker,expires,result,submitter FROM jobs WHERE id=?""", (ident(key),)).fetchone()
+            return dict(row) if row else None
+
+    def job_events(self, key, p=ADMIN):
+        require(p, "read")
+        with self.tx(write=False) as db:
+            rows = db.execute("SELECT seq,at,event,actor,attempt,detail FROM job_events WHERE job_id=? ORDER BY seq",
+                              (ident(key),)).fetchall()
+            return [dict(r) for r in rows]
+
+    def jobs(self, q, p=ADMIN):
+        require(p, "read")
+        where, args = [], []
+        if q.get("status"):
+            if q["status"] not in JOB_STATES:
+                raise ValueError("invalid status")
+            where.append("status=?")
+            args.append(q["status"])
+        if q.get("kind"):
+            where.append("kind=?")
+            args.append(ident(q["kind"]))
+        limit = bounded(int(q.get("limit", 100)), 1, 500)
+        sql = ("SELECT id,kind,ref,status,attempts,max_attempts,priority,created,updated,worker,expires,submitter FROM jobs"
+               + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY updated DESC,id LIMIT ?")
+        with self.tx(write=False) as db:
+            return {"jobs": [dict(r) for r in db.execute(sql, (*args, limit))]}
+
+    def events(self, q, p=ADMIN):
+        require(p, "read")
+        after = bounded(int(q.get("after", 0)), 0, 2**62)
+        limit = bounded(int(q.get("limit", 100)), 1, 1000)
+        with self.tx(write=False) as db:
+            rows = db.execute("SELECT * FROM events WHERE seq>? ORDER BY seq LIMIT ?", (after, limit)).fetchall()
+        events = [{"schema": 1, "seq": r["seq"], "at": r["at"], "type": r["type"], "subject": r["subject"],
+                   "dedup_key": r["dedup"], "data": json.loads(r["data"])} for r in rows]
+        return {"events": events, "next_after": events[-1]["seq"] if events else after}
+
+    def ready(self):
+        with self.tx(write=False) as db:
+            return {"ok": True, "schema_version": db.execute("PRAGMA user_version").fetchone()[0]}
+
+    # -- maintenance --
+    def prune(self, days, now=None):
+        """Delete terminal jobs, events and long-stale services older than `days`."""
+        now = now if now is not None else time.time()
+        cutoff = now - days * 86400
+        with self.tx() as db:
+            ids = [r[0] for r in db.execute(
+                f"SELECT id FROM jobs WHERE status IN ({','.join('?' * len(TERMINAL))}) AND updated<?", (*TERMINAL, cutoff))]
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                marks = ",".join("?" * len(chunk))
+                db.execute(f"DELETE FROM job_events WHERE job_id IN ({marks})", chunk)
+                db.execute(f"DELETE FROM jobs WHERE id IN ({marks})", chunk)
+            ev = db.execute("DELETE FROM events WHERE at<?", (cutoff,)).rowcount
+            sv = db.execute("DELETE FROM services WHERE state='stale' AND seen<?", (cutoff,)).rowcount
+        return {"jobs": len(ids), "events": ev, "services": sv}
+
+    def backup(self, dest):
+        """Online, consistent copy via the SQLite backup API, then integrity check."""
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".tmp")
+        tmp.unlink(missing_ok=True)
+        src, dst = sqlite3.connect(self.path), sqlite3.connect(tmp)
+        try:
+            src.backup(dst)
+            if dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise RuntimeError("backup integrity check failed")
+        finally:
+            dst.close()
+            src.close()
+        tmp.replace(dest)
+        return {"path": str(dest), "bytes": dest.stat().st_size}
+
+    # -- tokens --
+    def authenticate(self, token, admin_token):
+        if not token:
+            return None
+        if admin_token and hmac.compare_digest(token.encode(), admin_token.encode()):
+            return ADMIN
+        with self.tx(write=False) as db:
+            row = db.execute("SELECT * FROM tokens WHERE hash=? AND revoked IS NULL", (token_hash(token),)).fetchone()
+        if not row:
+            return None
+        kinds = json.loads(row["kinds"]) if row["kinds"] else None
+        return Principal(row["name"], frozenset(row["scopes"].split(",")), frozenset(kinds) if kinds else None)
+
+    def create_token(self, name, scopes, kinds=None):
+        name = ident(name)
+        if name == "admin":
+            raise ValueError("reserved name")
+        scopes = sorted(set(scopes))
+        if not scopes or any(s not in SCOPES for s in scopes):
+            raise ValueError(f"scopes must be from {SCOPES}")
+        kinds = sorted({ident(k) for k in kinds}) if kinds else None
+        token = "ait_" + secrets.token_urlsafe(32)
+        with self.tx() as db:
+            if db.execute("SELECT 1 FROM tokens WHERE name=?", (name,)).fetchone():
+                raise Conflict("token name exists; revoke first")
+            db.execute("INSERT INTO tokens VALUES(?,?,?,?,?,NULL)",
+                       (name, token_hash(token), ",".join(scopes), json.dumps(kinds) if kinds else None, time.time()))
+        return token
+
+    def revoke_token(self, name):
+        with self.tx() as db:
+            n = db.execute("DELETE FROM tokens WHERE name=?", (ident(name),)).rowcount
+        if not n:
+            raise KeyError("no such token")
+
+    def list_tokens(self):
+        with self.tx(write=False) as db:
+            return [{"name": r["name"], "scopes": r["scopes"].split(","),
+                     "kinds": json.loads(r["kinds"]) if r["kinds"] else None, "created": r["created"]}
+                    for r in db.execute("SELECT * FROM tokens ORDER BY name")]

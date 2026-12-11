@@ -1,0 +1,15 @@
+[Unit]
+Description=Online backup of agent infrastructure database
+
+[Service]
+Type=oneshot
+User=agentinfra
+Group=agentinfra
+WorkingDirectory=/opt/agent-infrastructure
+StateDirectory=agent-infrastructure
+# Rotates by weekday (7 copies). Ship /var/lib/agent-infrastructure/backup off-host separately.
+ExecStart=/bin/sh -c 'exec /usr/bin/python3 /opt/agent-infrastructure/infra.py backup --db /var/lib/agent-infrastructure/infra.db --out /var/lib/agent-infrastructure/backup/infra-$(date -u +%%a).db'
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
