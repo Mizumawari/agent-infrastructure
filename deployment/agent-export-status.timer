@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh status export every 5 minutes (freshness limit 15 min)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
