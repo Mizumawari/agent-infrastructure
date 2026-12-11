@@ -11,7 +11,9 @@ WorkingDirectory=/opt/agent-infrastructure
 ExecStart=/usr/bin/python3 /opt/agent-infrastructure/tools/export_status.py --db /var/lib/agent-infrastructure/infra.db --root /var/lib/agent-exports --max-age 900
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/agent-exports
+# DB dir must be writable for SQLite WAL -shm/-wal sidecars even with mode=ro.
+# Publisher (agentinfra) already owns the DB; gateway user stays read-only.
+ReadWritePaths=/var/lib/agent-exports /var/lib/agent-infrastructure
 ProtectHome=true
 PrivateTmp=true
 PrivateNetwork=true
