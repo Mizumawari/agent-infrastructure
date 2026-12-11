@@ -2,20 +2,24 @@
 Description=Shared agent infrastructure
 After=network-online.target
 Wants=network-online.target
+
 [Service]
 User=agentinfra
 Group=agentinfra
 WorkingDirectory=/opt/agent-infrastructure
 StateDirectory=agent-infrastructure
 EnvironmentFile=/etc/agent-infrastructure.env
-ExecStart=/usr/bin/python3 /opt/agent-infrastructure/infra.py --db /var/lib/agent-infrastructure/infra.db
+# Add --retention-days 30 once a retention/export policy is agreed.
+ExecStart=/usr/bin/python3 /opt/agent-infrastructure/infra.py serve --db /var/lib/agent-infrastructure/infra.db
 Restart=on-failure
 RestartSec=5
+TimeoutStopSec=15
 MemoryMax=128M
 CPUQuota=25%
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+
 [Install]
 WantedBy=multi-user.target

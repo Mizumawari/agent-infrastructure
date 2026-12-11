@@ -1,47 +1,142 @@
+"""Command-line client. Uses INFRA_URL (default http://127.0.0.1:8765) and INFRA_TOKEN."""
 import argparse
 import json
-import os
+import random
 import socket
-import urllib.request
-import shutil
 import time
 
-def call(path,body=None):
-    url=os.environ.get("INFRA_URL","http://127.0.0.1:8765")
-    if not (url.startswith("https://") or url.startswith("http://127.0.0.1:")):
-        raise ValueError("use HTTPS or localhost tunnel")
-    token=os.environ["INFRA_TOKEN"]
-    req=urllib.request.Request(url.rstrip("/")+path,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"},data=None if body is None else json.dumps(body).encode())
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self,*args,**kwargs):return None
-    with urllib.request.build_opener(NoRedirect()).open(req,timeout=10) as response:
-        return json.load(response)
+from agentinfra.client import APIError, Client, host_metrics, probe_file, probe_url
 
-def metrics():
-    out={}
-    try:
-        out["load1"]=os.getloadavg()[0]
-        with open("/proc/meminfo") as f:
-            for line in f:
-                k,v=line.split(":",1)
-                if k in ("MemTotal","MemAvailable"):out[k+"_kib"]=int(v.split()[0])
-    except OSError:pass
-    out["disk_free_bytes"]=shutil.disk_usage("/").free
-    return out
+
+def out(data):
+    print(json.dumps(data, ensure_ascii=False), flush=True)
+
+
+def heartbeat(c, a):
+    failures = 0
+    while True:
+        ok, why = True, None
+        if a.probe_file:
+            ok, why = probe_file(a.probe_file, a.probe_max_age)
+        if ok and a.probe_url:
+            ok, why = probe_url(a.probe_url)
+        try:
+            if ok:
+                metrics = host_metrics() if a.kind == "host" else {}
+                if why:
+                    metrics["probe"] = why
+                out(c.heartbeat(a.id, socket.gethostname(), a.kind, a.ttl, metrics))
+            else:
+                out({"skipped": a.id, "probe": why})  # let the service go stale on purpose
+            failures = 0
+        except Exception as e:  # noqa: BLE001
+            if not a.loop:
+                raise
+            failures += 1
+            out({"error": type(e).__name__, "failures": failures})
+        if not a.loop:
+            return
+        delay = a.interval if failures == 0 else min(a.ttl / 2, a.interval * 2 ** min(failures, 4))
+        time.sleep(delay * random.uniform(0.9, 1.1))
+
+
+def events(c, a):
+    after = a.after
+    while True:
+        page = c.events(after, a.limit)
+        for e in page["events"]:
+            out(e)
+        after = page["next_after"]
+        if not a.follow:
+            return
+        if not page["events"]:
+            time.sleep(a.poll)
+
 
 def main():
-    p=argparse.ArgumentParser()
-    p.add_argument("action",choices=["heartbeat","status"])
-    p.add_argument("--id",default=socket.gethostname())
-    p.add_argument("--loop",action="store_true")
-    a=p.parse_args()
-    while True:
-        try:
-            data=call("/v1/status") if a.action=="status" else call("/v1/heartbeat",{"id":a.id,"host":socket.gethostname(),"kind":"host","ttl":180,"metrics":metrics()})
-            print(json.dumps(data),flush=True)
-        except Exception as e:
-            if not a.loop:raise
-            print(type(e).__name__,flush=True)
-        if not a.loop:return
-        time.sleep(60)
-if __name__=="__main__":main()
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest="action", required=True)
+
+    h = sub.add_parser("heartbeat")
+    h.add_argument("--id", default=socket.gethostname())
+    h.add_argument("--kind", default="host")
+    h.add_argument("--ttl", type=int, default=180)
+    h.add_argument("--interval", type=float, default=60)
+    h.add_argument("--loop", action="store_true")
+    h.add_argument("--probe-file", help="only report fresh if this file is recent (e.g. a collector health file)")
+    h.add_argument("--probe-max-age", type=float, default=180)
+    h.add_argument("--probe-url", help="only report fresh if this local URL answers 2xx")
+
+    sub.add_parser("status")
+
+    s = sub.add_parser("submit")
+    s.add_argument("--id", required=True)
+    s.add_argument("--kind", required=True)
+    s.add_argument("--ref", required=True)
+    s.add_argument("--priority", type=int, default=0)
+    s.add_argument("--max-attempts", type=int, default=3)
+
+    cl = sub.add_parser("claim")
+    cl.add_argument("--worker", required=True)
+    cl.add_argument("--kind", required=True)
+    cl.add_argument("--seconds", type=int, default=300)
+
+    for name in ("renew", "finish"):
+        x = sub.add_parser(name)
+        x.add_argument("--id", required=True)
+        x.add_argument("--worker", required=True)
+        x.add_argument("--lease", required=True)
+        if name == "renew":
+            x.add_argument("--seconds", type=int, default=300)
+        else:
+            x.add_argument("--status", choices=["done", "retry", "failed"], required=True)
+            x.add_argument("--result", required=True)
+
+    ca = sub.add_parser("cancel")
+    ca.add_argument("--id", required=True)
+    ca.add_argument("--reason", default="cancelled")
+
+    j = sub.add_parser("job")
+    j.add_argument("id")
+    j.add_argument("--events", action="store_true")
+
+    js = sub.add_parser("jobs")
+    js.add_argument("--status")
+    js.add_argument("--kind")
+    js.add_argument("--limit", type=int, default=100)
+
+    ev = sub.add_parser("events")
+    ev.add_argument("--after", type=int, default=0)
+    ev.add_argument("--limit", type=int, default=100)
+    ev.add_argument("--follow", action="store_true")
+    ev.add_argument("--poll", type=float, default=5)
+
+    a = p.parse_args()
+    c = Client()
+    try:
+        if a.action == "heartbeat":
+            heartbeat(c, a)
+        elif a.action == "status":
+            out(c.status())
+        elif a.action == "submit":
+            out(c.submit(a.id, a.kind, a.ref, a.priority, a.max_attempts))
+        elif a.action == "claim":
+            out({"job": c.claim(a.worker, a.kind, a.seconds)})
+        elif a.action == "renew":
+            out(c.renew(a.id, a.worker, a.lease, a.seconds))
+        elif a.action == "finish":
+            out(c.finish(a.id, a.worker, a.lease, a.status, a.result))
+        elif a.action == "cancel":
+            out(c.cancel(a.id, a.reason))
+        elif a.action == "job":
+            out({"id": a.id, "events": c.job_events(a.id)} if a.events else c.job(a.id))
+        elif a.action == "jobs":
+            out(c.jobs(a.status, a.kind, a.limit))
+        elif a.action == "events":
+            events(c, a)
+    except APIError as e:
+        raise SystemExit(str(e))
+
+
+if __name__ == "__main__":
+    main()

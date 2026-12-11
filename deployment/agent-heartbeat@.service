@@ -1,0 +1,24 @@
+# Example: one instance per monitored service, e.g. agent-heartbeat@mdf-hyperliquid
+# /etc/agent-heartbeat/%i.env must set INFRA_TOKEN (token with heartbeat scope, name = id prefix)
+# and HEARTBEAT_ARGS, e.g.:
+#   HEARTBEAT_ARGS=--id mdf:hyperliquid --kind collector --ttl 180 --probe-file /var/lib/mdf/health/hyperliquid.json --probe-max-age 180
+[Unit]
+Description=Heartbeat for %i
+After=network-online.target agent-infrastructure.service
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/agent-infrastructure
+EnvironmentFile=/etc/agent-heartbeat/%i.env
+ExecStart=/usr/bin/python3 /opt/agent-infrastructure/client.py heartbeat --loop $HEARTBEAT_ARGS
+Restart=always
+RestartSec=10
+MemoryMax=64M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

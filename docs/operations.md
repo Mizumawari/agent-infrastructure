@@ -1,11 +1,31 @@
 # Deployment and boundaries
 Public repo: generic code only. Keep host names, credentials, internal URLs, real operational data in private deployment config. Do not copy internal hub code into this public repo without owner review.
-- Run unit tests on Linux, then local HTTP smoke test with generated token. Install under /opt/agent-infrastructure with dedicated unprivileged user/group agentinfra.
-- Create /etc/agent-infrastructure.env mode 0600 with INFRA_TOKEN generated randomly. Install unit, daemon-reload, enable --now only after tests. Bind localhost; use SSH tunnel or authenticated TLS proxy. No public firewall opening.
+
+## Install
+- Run unit tests on Linux, then a local HTTP smoke test with a generated token. Install under /opt/agent-infrastructure with dedicated unprivileged user/group agentinfra.
+- Create /etc/agent-infrastructure.env mode 0600 with `INFRA_TOKEN` (≥32 chars, random). This is the admin token; do not hand it to agents.
+- Install `agent-infrastructure.service`, daemon-reload, enable --now only after tests. Binds 127.0.0.1; use SSH tunnel or authenticated TLS proxy. No public firewall opening. A private-network bind needs `--allow-non-loopback` and is still plain HTTP.
+- Existing databases are migrated in place on start (schema v2 adds `services.state`, `jobs.submitter`, job_events, events, tokens). Take a backup first.
+
+## Agents
+- One token per agent: `sudo -u agentinfra python3 infra.py token create muse --db /var/lib/agent-infrastructure/infra.db --scopes read,submit,work --kinds research`. Workers then claim as `muse:<worker>`.
+- Heartbeats: `agent-heartbeat@.service` (one instance per monitored service). Prefer probes of the real service: e.g. market-data-factory `--probe-file /var/lib/mdf/health/<source>.json --probe-max-age 180` so the heartbeat stops when the collector stops succeeding. Health files must be readable by the heartbeat user.
+- Workers in Python: `agentinfra.client.run_worker(client, "muse:w1", "research", handle)` renews leases in the background; raise `Retry`/`Fail` to control outcome.
+
+## Existing systems
 - Keep existing hub-api/hub-sync/fast lane intact. Inventory its routes, auth, inbox/outbox, retry and dedup semantics; map adapters, run parallel read-only checks, then choose migration with rollback. No automatic dual writes.
-- Start one host heartbeat via client.py heartbeat --id unique-host --loop (supervised by systemd or existing runner). Add actual service freshness probes separately.
-- External monitor must check VPS from different failure domain. No remote restart or shell execution implemented. Noogenesis device runtime stays independent; adapter should emit schema-1 events from stale transitions with evidence refs and dedup keys; respect sensitivity and host egress policy. No cognitive logic here.
+- External monitor must check the VPS from a different failure domain. No remote restart or shell execution implemented.
+- Noogenesis device runtime stays independent; its adapter consumes `/v1/events` (schema 1, `dedup_key`, `seq` cursor) with a read-only token and maps stale/recovered transitions to its own events; respect sensitivity and host egress policy. No cognitive logic here.
 - Market-data-factory retains raw data, archive and quality authority; bot-workspace retains research/strategy; secondbrain retains durable knowledge; botsetup initial bootstrap only. GitHub remains approval/audit authority.
-- SQLite single writer, WAL; use sqlite backup API for backup (not copying live DB). Monitor disk/WAL growth; queue cap 100k rows; retention/export policy and service retirement before production scaling. Do not treat stale service as proof of downtime.
-- 128MiB and 25% CPU are provisional systemd limits, not measured consumption. Measure RSS, latency, disk, concurrent clients and 24h reliability alongside collectors. Current single-threaded HTTP server is intentionally low-volume; use private network only and benchmark before scaling. Queue has no automatic execution, per-agent ACL, lease renewal, or durable transition history yet.
-- Acceptance: auth rejection, duplicate submission, competing claims, expired lease, restart persistence, old lease rejected, external heartbeat loss, backup restore. Verify before cutover.
+
+## Storage
+- SQLite WAL, `synchronous=FULL`, one write transaction at a time (`BEGIN IMMEDIATE`). Backups: `infra.py backup` (SQLite backup API + integrity check), never copy the live file; `agent-infrastructure-backup.timer` keeps 7 rotating copies — ship them off-host.
+- Retention: `infra.py prune --days N` or server `--retention-days N` (hourly) deletes terminal jobs with their history, events and services stale for N days. Off by default until a retention/export policy is agreed. Queue cap 100k rows, registry cap 10k.
+- Sweeper (every 15 s) marks stale services and expires leases even without traffic.
+
+## Limits and measurement
+- 128 MiB / 25% CPU are provisional systemd limits. Threaded server with a concurrency cap (default 16, excess → 503). Measure RSS, latency, disk/WAL growth, concurrent clients and 24h reliability alongside collectors before scaling.
+- Access log: one JSON line per request to journald with route template, status, latency, token name — never raw paths, query strings or credentials.
+
+## Acceptance (automated in tests/, re-verify on the VPS before cutover)
+auth rejection, scope/identity/kind enforcement, duplicate submission, competing claims, expired lease, old lease rejected, lease renewal, cancel, restart persistence, stale/recovered events without duplicates, v1→v2 migration, backup restore. Manually: external heartbeat loss from another failure domain, forced reboot.

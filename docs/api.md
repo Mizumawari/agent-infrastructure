@@ -1,10 +1,47 @@
 # API v1
-All requests authenticated. JSON bodies. Single trusted group, not multi-tenant.
-- GET /health: HTTP process liveness, not database readiness.
-- GET /v1/status: service freshness, reported metrics, queue counts (first 1000 services; total included).
-- POST /v1/heartbeat: id, host, kind, ttl (seconds), metrics object. Server receive time is authoritative for freshness. Metrics are reporter observations, not independent proof. Use service-specific checks rather than host heartbeat alone.
-- POST /v1/jobs: id (idempotency key), kind, ref (pointer to authorized work), priority, max_attempts. Submission does not authorize execution.
-- POST /v1/claim: worker, kind, seconds. Returns job and lease token or null.
-- POST /v1/finish: id, worker, lease, status (done/retry/failed), result (reference).
-- GET /v1/jobs/{id}: state and result, no lease token.
-Delivery is at least once; expired leases may be reassigned, workers must use idempotent operations and check authorization. No lease renewal in v0; tasks must finish within lease or use smaller units. No executable commands in queue. Formal approval remains outside this service.
+All requests need `Authorization: Bearer <token>`. JSON bodies (≤32 KiB). Single trusted operator group; per-agent tokens narrow permissions but are not a multi-tenant boundary.
+
+## Tokens and scopes
+- Admin token: `INFRA_TOKEN` env of the server (all scopes).
+- Agent tokens: `infra.py token create NAME --scopes read,work [--kinds research,backtest]`. Shown once; only a SHA-256 is stored. `token list`, `token revoke NAME`.
+- Scopes: `read` (status, jobs, events), `heartbeat`, `submit` (submit, cancel own jobs), `work` (claim, renew, finish), `admin`.
+- Identity binding: a non-admin token named `muse` may only heartbeat/claim as `muse` or `muse:<suffix>` (e.g. `muse:w1`). `--kinds` limits which job kinds it may submit/claim.
+
+| Code | Meaning |
+|---|---|
+| 400 | invalid request | 
+| 401 | unknown/revoked token |
+| 403 | scope, identity or kind not allowed |
+| 404 | unknown route or job |
+| 409 | conflict (idempotency, lease invalid/expired, already terminal, identity mismatch, capacity) |
+| 503 | database unavailable or server busy (concurrency limit) |
+
+## Liveness
+- `GET /health` — process liveness, uptime.
+- `GET /ready` — database reachable, schema version.
+- `GET /v1/status` — services (first 1000, with `fresh`), counts, `stale_count`, `leases_overdue`, `last_event_seq`, server response counters.
+
+## Services
+- `POST /v1/heartbeat` `{id, host, kind, ttl=180, metrics={}}` — server receive time is authoritative. Metrics are reporter observations, not proof. Prefer service probes (`client.py heartbeat --probe-file/--probe-url`) over host heartbeat alone.
+
+## Jobs (at-least-once, leased)
+- `POST /v1/jobs` `{id, kind, ref, priority=0, max_attempts=3}` — `id` is the idempotency key; identical resubmission returns `duplicate: true`, different fields → 409. Submission does not authorize execution.
+- `POST /v1/claim` `{worker, kind, seconds=300}` → `{job: {id, kind, ref, lease, expires, attempt, max_attempts}}` or `{job: null}`.
+- `POST /v1/renew` `{id, worker, lease, seconds=300}` — extend a live lease (from now). Expired leases cannot be renewed.
+- `POST /v1/finish` `{id, worker, lease, status: done|retry|failed, result}` — `retry` requeues until `max_attempts`, then fails.
+- `POST /v1/cancel` `{id, reason}` — submitter or admin; works on queued or leased jobs (the lease becomes invalid).
+- `GET /v1/jobs?status=&kind=&limit=100` — newest first, no lease tokens.
+- `GET /v1/jobs/{id}` — state, result, current worker/expiry, submitter.
+- `GET /v1/jobs/{id}/events` — durable transition history: submitted, leased, renewed, finished, lease_expired, cancelled.
+
+Workers must use idempotent operations and re-check authorization of `ref`. No executable commands in the queue. Formal approval stays outside this service (GitHub).
+
+## Event feed
+`GET /v1/events?after=<seq>&limit=100` → `{events: [...], next_after}`. Consumers persist `next_after` and poll.
+
+```json
+{"schema": 1, "seq": 12, "at": 1765500000.1, "type": "service.stale", "subject": "mdf:hyperliquid",
+ "dedup_key": "service.stale:mdf:hyperliquid:1765499800.0", "data": {"host": "vps1", "kind": "collector", "last_seen": 1765499800.0, "ttl": 180}}
+```
+
+Types: `service.registered`, `service.stale`, `service.recovered` (`gap_s`), `job.failed` (terminal). Every stale is followed by at most one recovered; `dedup_key` is unique, so replays are safe. A stale service is not proof of downtime.
