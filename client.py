@@ -17,7 +17,7 @@ def heartbeat(c, a):
     while True:
         ok, why = True, None
         if a.probe_file:
-            ok, why = probe_file(a.probe_file, a.probe_max_age)
+            ok, why = probe_file(a.probe_file, a.probe_max_age, a.probe_field)
         if ok and a.probe_url:
             ok, why = probe_url(a.probe_url)
         try:
@@ -65,6 +65,7 @@ def main():
     h.add_argument("--loop", action="store_true")
     h.add_argument("--probe-file", help="only report fresh if this file is recent (e.g. a collector health file)")
     h.add_argument("--probe-max-age", type=float, default=180)
+    h.add_argument("--probe-field", help="JSON timestamp field to age instead of mtime (e.g. last_success)")
     h.add_argument("--probe-url", help="only report fresh if this local URL answers 2xx")
 
     sub.add_parser("status")

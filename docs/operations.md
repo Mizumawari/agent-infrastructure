@@ -9,7 +9,7 @@ Public repo: generic code only. Keep host names, credentials, internal URLs, rea
 
 ## Agents
 - One token per agent: `sudo -u agentinfra python3 infra.py token create muse --db /var/lib/agent-infrastructure/infra.db --scopes read,submit,work --kinds research`. Workers then claim as `muse:<worker>`.
-- Heartbeats: `agent-heartbeat@.service` (one instance per monitored service). Prefer probes of the real service: e.g. market-data-factory `--probe-file /var/lib/mdf/health/<source>.json --probe-max-age 180` so the heartbeat stops when the collector stops succeeding. Health files must be readable by the heartbeat user.
+- Heartbeats: `agent-heartbeat@.service` (one instance per monitored service). Prefer probes of the real service: e.g. market-data-factory `--probe-file /var/lib/mdf/health/<source>.json --probe-field last_success --probe-max-age 180` so the heartbeat stops when the collector stops succeeding. Without `--probe-field` only the file mtime is checked, and mdf rewrites its health files on failures too. Health files must be readable by the heartbeat user.
 - Workers in Python: `agentinfra.client.run_worker(client, "muse:w1", "research", handle)` renews leases in the background; raise `Retry`/`Fail` to control outcome.
 
 ## Existing systems
