@@ -86,6 +86,8 @@ class Handler(BaseHTTPRequestHandler):
                 return "/v1/status", status
             if path == "/v1/jobs":
                 return "/v1/jobs", lambda: s.jobs(query, p)
+            if path == "/v1/desired":
+                return "/v1/desired", lambda: {"desired": s.desired(p)}
             if path == "/v1/events":
                 return "/v1/events", lambda: s.events(query, p)
             if path.startswith("/v1/jobs/"):
@@ -101,7 +103,8 @@ class Handler(BaseHTTPRequestHandler):
                 return "/v1/jobs/{id}", one
         if method == "POST":
             routes = {"/v1/heartbeat": s.heartbeat, "/v1/jobs": s.submit, "/v1/claim": s.claim,
-                      "/v1/renew": s.renew, "/v1/finish": s.finish, "/v1/cancel": s.cancel}
+                      "/v1/renew": s.renew, "/v1/finish": s.finish, "/v1/cancel": s.cancel,
+                      "/v1/desired": s.set_desired}
             if path in routes:
                 fn = routes[path]
                 return path, lambda: fn(self._body(), p)

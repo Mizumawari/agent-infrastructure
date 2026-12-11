@@ -79,6 +79,14 @@ class Client:
         q = {k: v for k, v in {"status": status, "kind": kind, "limit": limit}.items() if v is not None}
         return self.call("/v1/jobs", query=q)["jobs"]
 
+    def set_desired(self, id, state="active", max_silence=300, host=None, kind=None, note=None):
+        body = {"id": id, "state": state, "max_silence": max_silence}
+        body.update({k: v for k, v in {"host": host, "kind": kind, "note": note}.items() if v is not None})
+        return self.call("/v1/desired", body)
+
+    def desired(self):
+        return self.call("/v1/desired")["desired"]
+
     def events(self, after=0, limit=100):
         return self.call("/v1/events", query={"after": after, "limit": limit})
 

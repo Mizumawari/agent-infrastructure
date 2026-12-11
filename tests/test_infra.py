@@ -133,6 +133,31 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.s.create_token("x", ["root"])
 
+    def test_desired_missing_paused_retired(self):
+        with patch(T, return_value=100):
+            self.s.set_desired({"id": "mdf:hl", "max_silence": 60, "host": "vps1", "kind": "collector"})
+            self.s.heartbeat({"id": "svc", "host": "h", "kind": "c", "ttl": 10})
+            self.s.set_desired({"id": "svc", "state": "paused", "note": "maintenance"})
+        self.assertEqual(self.s.desired(now=120)[0]["condition"], "pending")
+        self.assertEqual(self.s.sweep(now=200)["missing"], 1)
+        self.s.sweep(now=300)  # dedup: still one missing event
+        types = [e["type"] for e in self.s.events({})["events"]]
+        self.assertEqual(types.count("service.missing"), 1)
+        self.assertNotIn("service.stale", types)  # paused service went stale silently
+        self.assertEqual({d["id"]: d["condition"] for d in self.s.desired(now=300)}, {"mdf:hl": "missing", "svc": "paused"})
+        with self.assertRaises(Conflict):
+            self.s.heartbeat({"id": "mdf:hl", "host": "other", "kind": "collector"})
+        with patch(T, return_value=310):
+            self.s.heartbeat({"id": "mdf:hl", "host": "vps1", "kind": "collector", "ttl": 60})
+        self.assertEqual(self.s.desired(now=320)[0]["condition"], "ok")
+        self.s.set_desired({"id": "svc", "state": "retired"})
+        with self.assertRaises(Conflict):
+            self.s.heartbeat({"id": "svc", "host": "h", "kind": "c"})
+        with self.assertRaises(Conflict):
+            self.s.set_desired({"id": "svc", "state": "active"})
+        with self.assertRaises(Forbidden):
+            self.s.set_desired({"id": "x"}, Principal("muse", frozenset({"read", "heartbeat"}), None))
+
     def test_backup_restore(self):
         self.s.submit({"id": "j", "kind": "r", "ref": "x"})
         out = Path(self.tmp.name) / "bk" / "copy.db"
@@ -165,7 +190,7 @@ class StoreTests(unittest.TestCase):
         """)
         db.close()
         s = Store(legacy)
-        self.assertEqual(s.ready()["schema_version"], 2)
+        self.assertEqual(s.ready()["schema_version"], 3)
         self.assertEqual(s.job("j")["status"], "queued")
         s.sweep(now=1000)
         self.assertEqual(s.events({})["events"][0]["type"], "service.stale")
@@ -212,6 +237,9 @@ class HTTPTests(unittest.TestCase):
             self.admin.jobs(status="bogus")
         self.assertEqual(e.exception.status, 400)
         self.assertTrue(self.admin.call("/ready")["ok"])
+        self.admin.set_desired("expected:svc", max_silence=600)
+        self.assertEqual(self.admin.desired()[0]["condition"], "pending")
+        self.assertEqual(self.admin.status()["desired"], {"pending": 1})
         self.assertIn("server", self.admin.status())
 
     def test_competing_claims_single_winner(self):

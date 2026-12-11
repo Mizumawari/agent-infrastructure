@@ -14,7 +14,8 @@ from collections import namedtuple
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+DESIRED_STATES = ("active", "paused", "retired")
 MAX_SERVICES = 10_000
 MAX_JOBS = 100_000
 TERMINAL = ("done", "failed", "cancelled")
@@ -39,6 +40,9 @@ CREATE TABLE IF NOT EXISTS events(
  seq INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, type TEXT NOT NULL,
  subject TEXT NOT NULL, dedup TEXT NOT NULL UNIQUE, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS events_at ON events(at);
+CREATE TABLE IF NOT EXISTS desired(
+ id TEXT PRIMARY KEY, host TEXT, kind TEXT, max_silence INTEGER NOT NULL,
+ state TEXT NOT NULL, note TEXT, since REAL NOT NULL, updated REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS tokens(
  name TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
  kinds TEXT, created REAL NOT NULL, revoked REAL);
@@ -198,6 +202,13 @@ class Store:
             raise ValueError("metrics too large")
         now = time.time()
         with self.tx() as db:
+            want = db.execute("SELECT * FROM desired WHERE id=?", (key,)).fetchone()
+            if want:
+                if want["state"] == "retired":
+                    raise Conflict("service retired")
+                if (want["host"] and want["host"] != host) or (want["kind"] and want["kind"] != kind):
+                    raise Conflict("service identity differs from desired state")
+            quiet = bool(want and want["state"] == "paused")
             old = db.execute("SELECT host,kind,state,seen,ttl FROM services WHERE id=?", (key,)).fetchone()
             if old and (old["host"], old["kind"]) != (host, kind):
                 raise Conflict("service identity mismatch")
@@ -205,7 +216,7 @@ class Store:
                 if db.execute("SELECT COUNT(*) FROM services").fetchone()[0] >= MAX_SERVICES:
                     raise Conflict("registry full")
                 self._event(db, now, "service.registered", key, f"service.registered:{key}", {"host": host, "kind": kind})
-            elif old["state"] == "stale" or now - old["seen"] > old["ttl"]:
+            elif not quiet and (old["state"] == "stale" or now - old["seen"] > old["ttl"]):
                 if old["state"] != "stale":  # sweeper hadn't run yet; keep stale->recovered pairs
                     self._event(db, now, "service.stale", key, f"service.stale:{key}:{old['seen']}",
                                 {"host": host, "kind": kind, "last_seen": old["seen"], "ttl": old["ttl"]})
@@ -220,13 +231,69 @@ class Store:
         """Mark stale services and expire leases. Safe to call often."""
         now = now if now is not None else time.time()
         with self.tx() as db:
-            rows = db.execute("SELECT * FROM services WHERE state='fresh' AND seen+ttl<?", (now,)).fetchall()
+            rows = db.execute("""SELECT s.*, d.state AS desired_state FROM services s
+                LEFT JOIN desired d ON d.id=s.id WHERE s.state='fresh' AND s.seen+s.ttl<?""", (now,)).fetchall()
             for r in rows:
+                # Paused services go stale silently: an intentional stop is not an incident.
                 db.execute("UPDATE services SET state='stale' WHERE id=?", (r["id"],))
-                self._event(db, now, "service.stale", r["id"], f"service.stale:{r['id']}:{r['seen']}",
-                            {"host": r["host"], "kind": r["kind"], "last_seen": r["seen"], "ttl": r["ttl"]})
+                if r["desired_state"] not in ("paused", "retired"):
+                    self._event(db, now, "service.stale", r["id"], f"service.stale:{r['id']}:{r['seen']}",
+                                {"host": r["host"], "kind": r["kind"], "last_seen": r["seen"], "ttl": r["ttl"]})
+            missing = db.execute("""SELECT d.* FROM desired d LEFT JOIN services s ON s.id=d.id
+                WHERE d.state='active' AND s.id IS NULL AND d.since+d.max_silence<?""", (now,)).fetchall()
+            for d in missing:
+                self._event(db, now, "service.missing", d["id"], f"service.missing:{d['id']}:{d['since']}",
+                            {"host": d["host"], "kind": d["kind"], "expected_since": d["since"],
+                             "max_silence": d["max_silence"]})
             expired = self.expire(db, now)
-        return {"stale": len(rows), "expired": expired}
+        return {"stale": len(rows), "missing": len(missing), "expired": expired}
+
+    # -- desired state --
+    def set_desired(self, b, p=ADMIN):
+        """Declare that a service is expected (active), intentionally stopped (paused)
+        or permanently removed (retired). Admin only."""
+        require(p, "admin")
+        key = ident(b["id"])
+        state = b.get("state", "active")
+        if state not in DESIRED_STATES:
+            raise ValueError("invalid desired state")
+        max_silence = bounded(b.get("max_silence", 300), 10, 7 * 86400)
+        host = ident(b["host"]) if b.get("host") is not None else None
+        kind = ident(b["kind"]) if b.get("kind") is not None else None
+        note = ref(b["note"]) if b.get("note") is not None else None
+        now = time.time()
+        with self.tx() as db:
+            old = db.execute("SELECT * FROM desired WHERE id=?", (key,)).fetchone()
+            if old and old["state"] == "retired" and state != "retired":
+                raise Conflict("retired services are not resurrected; use a new id")
+            since = old["since"] if old and old["state"] == state else now
+            db.execute("""INSERT INTO desired(id,host,kind,max_silence,state,note,since,updated) VALUES(?,?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET host=excluded.host,kind=excluded.kind,max_silence=excluded.max_silence,
+                state=excluded.state,note=excluded.note,since=excluded.since,updated=excluded.updated""",
+                       (key, host, kind, max_silence, state, note, since, now))
+            if not old or old["state"] != state:
+                self._event(db, now, f"service.{state}", key, f"service.{state}:{key}:{now}",
+                            {"host": host, "kind": kind, "note": note})
+        return {"id": key, "state": state, "since": since}
+
+    def desired(self, p=ADMIN, now=None):
+        require(p, "read")
+        now = now if now is not None else time.time()
+        with self.tx(write=False) as db:
+            rows = db.execute("""SELECT d.*, s.seen, s.ttl FROM desired d LEFT JOIN services s ON s.id=d.id
+                ORDER BY d.id LIMIT 1000""").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            if r["state"] != "active":
+                cond = r["state"]
+            elif r["seen"] is None:
+                cond = "missing" if now - r["since"] > r["max_silence"] else "pending"
+            else:
+                cond = "ok" if now - r["seen"] <= r["ttl"] else "stale"
+            d["condition"] = cond
+            out.append(d)
+        return out
 
     # -- jobs --
     def submit(self, b, p=ADMIN):
@@ -327,7 +394,17 @@ class Store:
                 services.append(d)
             counts = {r[0]: r[1] for r in db.execute("SELECT status,COUNT(*) FROM jobs GROUP BY status")}
             overdue = db.execute("SELECT COUNT(*) FROM jobs WHERE status='leased' AND expires<=?", (now,)).fetchone()[0]
-            return {"server_time": now, "services": services,
+            desired = {}
+            for r in db.execute("""SELECT d.state, d.since, d.max_silence, s.seen, s.ttl FROM desired d
+                    LEFT JOIN services s ON s.id=d.id"""):
+                if r["state"] != "active":
+                    c = r["state"]
+                elif r["seen"] is None:
+                    c = "missing" if now - r["since"] > r["max_silence"] else "pending"
+                else:
+                    c = "ok" if now - r["seen"] <= r["ttl"] else "stale"
+                desired[c] = desired.get(c, 0) + 1
+            return {"server_time": now, "services": services, "desired": desired,
                     "service_count": db.execute("SELECT COUNT(*) FROM services").fetchone()[0],
                     "stale_count": sum(not s["fresh"] for s in services),
                     "jobs": counts, "leases_overdue": overdue,
