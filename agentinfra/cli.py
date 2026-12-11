@@ -7,7 +7,7 @@ import sys
 from .server import serve
 from .store import SCOPES, Store
 
-COMMANDS = ("serve", "token", "backup", "prune", "sweep")
+COMMANDS = ("serve", "token", "desired", "backup", "prune", "sweep")
 
 
 def _db(p):
@@ -44,6 +44,19 @@ def main(argv=None):
     for x in (c, r, ls):
         _db(x)
 
+    d = sub.add_parser("desired", help="declare expected / paused / retired services")
+    dsub = d.add_subparsers(dest="dcmd", required=True)
+    ds = dsub.add_parser("set")
+    ds.add_argument("id")
+    ds.add_argument("--state", choices=["active", "paused", "retired"], default="active")
+    ds.add_argument("--max-silence", type=int, default=300, help="seconds a never-seen active service may stay silent")
+    ds.add_argument("--host")
+    ds.add_argument("--kind")
+    ds.add_argument("--note")
+    dl = dsub.add_parser("list")
+    for x in (ds, dl):
+        _db(x)
+
     b = sub.add_parser("backup", help="online consistent backup (SQLite backup API)")
     _db(b)
     b.add_argument("--out", required=True)
@@ -74,6 +87,12 @@ def main(argv=None):
             print(json.dumps({"revoked": a.name}))
         else:
             print(json.dumps(store.list_tokens(), indent=1))
+    elif a.cmd == "desired":
+        if a.dcmd == "set":
+            print(json.dumps(store.set_desired({"id": a.id, "state": a.state, "max_silence": a.max_silence,
+                                                "host": a.host, "kind": a.kind, "note": a.note})))
+        else:
+            print(json.dumps(store.desired(), indent=1))
     elif a.cmd == "backup":
         print(json.dumps(store.backup(a.out)))
     elif a.cmd == "prune":

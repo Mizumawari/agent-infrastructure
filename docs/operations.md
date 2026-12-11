@@ -12,6 +12,11 @@ Public repo: generic code only. Keep host names, credentials, internal URLs, rea
 - Heartbeats: `agent-heartbeat@.service` (one instance per monitored service). Prefer probes of the real service: e.g. market-data-factory `--probe-file /var/lib/mdf/health/<source>.json --probe-field last_success --probe-max-age 180` so the heartbeat stops when the collector stops succeeding. Without `--probe-field` only the file mtime is checked, and mdf rewrites its health files on failures too. Health files must be readable by the heartbeat user.
 - Workers in Python: `agentinfra.client.run_worker(client, "muse:w1", "research", handle)` renews leases in the background; raise `Retry`/`Fail` to control outcome.
 
+## Desired state
+- Declare every service that must be running: `infra.py desired set mdf:hyperliquid --host vps1 --kind collector --max-silence 300`. Without this, a service that never starts is invisible (nothing heartbeats, nothing goes stale).
+- Before planned maintenance, `--state paused`; afterwards `--state active`. Decommission with `--state retired` so a stray old process cannot re-register under the same id.
+- Schema v3 adds the `desired` table; migration is automatic on start.
+
 ## Existing systems
 - Keep existing hub-api/hub-sync/fast lane intact. Inventory its routes, auth, inbox/outbox, retry and dedup semantics; map adapters, run parallel read-only checks, then choose migration with rollback. No automatic dual writes.
 - External monitor must check the VPS from a different failure domain. No remote restart or shell execution implemented.

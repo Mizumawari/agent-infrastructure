@@ -24,6 +24,11 @@ All requests need `Authorization: Bearer <token>`. JSON bodies (≤32 KiB). Sing
 ## Services
 - `POST /v1/heartbeat` `{id, host, kind, ttl=180, metrics={}}` — server receive time is authoritative. Metrics are reporter observations, not proof. Prefer service probes (`client.py heartbeat --probe-file/--probe-url`) over host heartbeat alone.
 
+## Desired state (admin)
+- `POST /v1/desired` `{id, state: active|paused|retired, max_silence=300, host?, kind?, note?}` — declare what should exist. `active`: a service that has never heartbeated within `max_silence` of being declared raises `service.missing`. `paused`: intentional stop; the service goes stale silently (no `service.stale`/`recovered`). `retired`: heartbeats are rejected (409) and the id can never be made active again — use a new id. If `host`/`kind` are set, heartbeats with other values are rejected.
+- `GET /v1/desired` (read) — each entry with `condition`: ok, stale, pending (declared, not yet due), missing, paused, retired. `/v1/status` includes counts per condition.
+- CLI: `infra.py desired set ID [--state] [--max-silence] [--host] [--kind] [--note] --db PATH`, `infra.py desired list --db PATH`.
+
 ## Jobs (at-least-once, leased)
 - `POST /v1/jobs` `{id, kind, ref, priority=0, max_attempts=3}` — `id` is the idempotency key; identical resubmission returns `duplicate: true`, different fields → 409. Submission does not authorize execution.
 - `POST /v1/claim` `{worker, kind, seconds=300}` → `{job: {id, kind, ref, lease, expires, attempt, max_attempts}}` or `{job: null}`.
@@ -44,4 +49,4 @@ Workers must use idempotent operations and re-check authorization of `ref`. No e
  "dedup_key": "service.stale:mdf:hyperliquid:1765499800.0", "data": {"host": "vps1", "kind": "collector", "last_seen": 1765499800.0, "ttl": 180}}
 ```
 
-Types: `service.registered`, `service.stale`, `service.recovered` (`gap_s`), `job.failed` (terminal). Every stale is followed by at most one recovered; `dedup_key` is unique, so replays are safe. A stale service is not proof of downtime.
+Types: `service.registered`, `service.stale`, `service.recovered` (`gap_s`), `service.missing`, `service.active` / `service.paused` / `service.retired` (desired-state changes), `job.failed` (terminal). Every stale is followed by at most one recovered; `dedup_key` is unique, so replays are safe. A stale service is not proof of downtime.
