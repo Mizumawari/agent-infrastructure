@@ -1,0 +1,21 @@
+[Unit]
+Description=Shared agent infrastructure
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=agentinfra
+Group=agentinfra
+WorkingDirectory=/opt/agent-infrastructure
+StateDirectory=agent-infrastructure
+EnvironmentFile=/etc/agent-infrastructure.env
+ExecStart=/usr/bin/python3 /opt/agent-infrastructure/infra.py --db /var/lib/agent-infrastructure/infra.db
+Restart=on-failure
+RestartSec=5
+MemoryMax=128M
+CPUQuota=25%
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target
