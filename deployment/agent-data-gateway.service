@@ -1,13 +1,18 @@
 [Unit]
 Description=Agent Infrastructure external read-only export gateway
 After=local-fs.target
+
 [Service]
 User=agentgateway
 Group=agentgateway
 WorkingDirectory=/opt/agent-infrastructure
-ExecStart=/usr/bin/python3 -m agentinfra.gateway --root /var/lib/agent-exports --clients /etc/agent-gateway/clients.json
+# --require-access: reject requests that did not pass Cloudflare Access (misrouted tunnel tripwire).
+# Add --access-aud <AUD tag of the Access application> once known.
+ExecStart=/usr/bin/python3 -m agentinfra.gateway --root /var/lib/agent-exports --clients /etc/agent-gateway/clients.json --require-access
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
+TimeoutStopSec=10
 MemoryMax=96M
 CPUQuota=15%
 TasksMax=16
@@ -15,7 +20,13 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
 UMask=0077
+
 [Install]
 WantedBy=multi-user.target

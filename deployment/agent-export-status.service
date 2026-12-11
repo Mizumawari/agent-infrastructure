@@ -1,0 +1,17 @@
+[Unit]
+Description=Publish allowlisted infrastructure status export for the gateway
+
+[Service]
+Type=oneshot
+# Publisher identity: may read the internal DB and write /var/lib/agent-exports (setgid agentgateway).
+User=agentinfra
+Group=agentinfra
+SupplementaryGroups=agentgateway
+WorkingDirectory=/opt/agent-infrastructure
+ExecStart=/usr/bin/python3 /opt/agent-infrastructure/tools/export_status.py --db /var/lib/agent-infrastructure/infra.db --root /var/lib/agent-exports --max-age 900
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/agent-exports
+ProtectHome=true
+PrivateTmp=true
+PrivateNetwork=true
