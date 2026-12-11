@@ -1,0 +1,21 @@
+[Unit]
+Description=Agent Infrastructure external read-only export gateway
+After=local-fs.target
+[Service]
+User=agentgateway
+Group=agentgateway
+WorkingDirectory=/opt/agent-infrastructure
+ExecStart=/usr/bin/python3 -m agentinfra.gateway --root /var/lib/agent-exports --clients /etc/agent-gateway/clients.json
+Restart=on-failure
+RestartSec=5
+MemoryMax=96M
+CPUQuota=15%
+TasksMax=16
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+[Install]
+WantedBy=multi-user.target
