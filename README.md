@@ -27,3 +27,13 @@ python3 -m unittest discover -s tests -v
 API defaults to 127.0.0.1:8765. All calls require a bearer token. Use SSH tunnel or authenticated TLS proxy on a private network. Never expose plain HTTP publicly. One trusted operator group; per-agent tokens restrict scopes, identities and job kinds but are not a security boundary between hostile tenants. Only store non-secret references, not credentials or sensitive payloads.
 
 See docs/api.md, docs/operations.md, and docs/findings-2026-12-12.md (current findings). Existing hubs remain authoritative until migration is tested. No remote command execution, automatic restart of remote hosts, model calls, or orders.
+
+## Worker decisions when a dependency is pending
+
+On startup, completion or a wait, check stop instructions, allowed job kinds, available inputs and remaining budget. Pause the dependent step. Choose another authorized, ready job only if it can produce useful evidence within the available resources. Reserve capacity for required operations and never infer spare capacity from missing usage data.
+
+- Check for duplicate work before submitting. Reuse a stable job ID for the same inputs and keep results idempotent across lease expiry.
+- If only one job is runnable, [claim that ID](docs/api.md). Do not claim unrelated work and return it for retry while waiting for approval. Stop processing if the lease is lost.
+- Record the blocked step, missing prerequisite, resume trigger and any independent progress in the existing task record. If nothing useful is ready, wait for the next scheduled check or input change. Avoid busy polling.
+
+These are operator and worker instructions. They do not change server scheduling, token scopes or retry limits.
