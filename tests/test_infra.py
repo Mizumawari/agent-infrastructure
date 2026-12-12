@@ -175,6 +175,26 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.s.job("live")["status"], "queued")
         self.assertEqual(self.s.job_events("old"), [])
 
+    def test_prune_preserves_declared_service_observation(self):
+        with patch(T, return_value=100):
+            for key, state in (("active", "active"), ("paused", "paused"),
+                               ("retired", "retired"), ("unmanaged", None)):
+                self.s.heartbeat({"id": key, "host": "h", "kind": "c", "ttl": 10})
+                if state:
+                    self.s.set_desired({"id": key, "state": state})
+        self.s.sweep(now=200)
+        now = 100 + 2 * 86400
+        self.assertEqual(self.s.prune(1, now=now)["services"], 2)
+        self.assertEqual({r["id"]: r["condition"] for r in self.s.desired(now=now)},
+                         {"active": "stale", "paused": "paused", "retired": "retired"})
+        self.assertEqual(self.s.sweep(now=now)["missing"], 0)
+        reopened = Store(self.path)
+        self.assertEqual(reopened.sweep(now=now + 1)["missing"], 0)
+        with patch(T, return_value=now + 2):
+            reopened.heartbeat({"id": "active", "host": "h", "kind": "c", "ttl": 10})
+        self.assertEqual({r["id"]: r["condition"] for r in reopened.desired(now=now + 3)}["active"], "ok")
+        self.assertIn("service.recovered", [e["type"] for e in reopened.events({})["events"]])
+
     def test_migrates_v1_database(self):
         legacy = Path(self.tmp.name) / "legacy.db"
         db = sqlite3.connect(legacy)

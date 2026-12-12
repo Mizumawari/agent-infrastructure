@@ -457,7 +457,7 @@ class Store:
 
     # -- maintenance --
     def prune(self, days, now=None):
-        """Delete terminal jobs, events and long-stale services older than `days`."""
+        """Delete old terminal jobs/events and stale unmanaged or retired services."""
         now = now if now is not None else time.time()
         cutoff = now - days * 86400
         with self.tx() as db:
@@ -469,7 +469,12 @@ class Store:
                 db.execute(f"DELETE FROM job_events WHERE job_id IN ({marks})", chunk)
                 db.execute(f"DELETE FROM jobs WHERE id IN ({marks})", chunk)
             ev = db.execute("DELETE FROM events WHERE at<?", (cutoff,)).rowcount
-            sv = db.execute("DELETE FROM services WHERE state='stale' AND seen<?", (cutoff,)).rowcount
+            # Keep the last observed state of declared active/paused services.
+            # Otherwise pruning turns a known stale service into a never-seen
+            # service and the next sweep emits a misleading missing incident.
+            sv = db.execute("""DELETE FROM services WHERE state='stale' AND seen<?
+                AND NOT EXISTS (SELECT 1 FROM desired d WHERE d.id=services.id
+                                AND d.state IN ('active','paused'))""", (cutoff,)).rowcount
         return {"jobs": len(ids), "events": ev, "services": sv}
 
     def backup(self, dest):
