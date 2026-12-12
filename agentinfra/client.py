@@ -57,8 +57,11 @@ class Client:
     def submit(self, id, kind, ref, priority=0, max_attempts=3):
         return self.call("/v1/jobs", {"id": id, "kind": kind, "ref": ref, "priority": priority, "max_attempts": max_attempts})
 
-    def claim(self, worker, kind, seconds=300):
-        return self.call("/v1/claim", {"worker": worker, "kind": kind, "seconds": seconds})["job"]
+    def claim(self, worker, kind, seconds=300, job_id=None):
+        body = {"worker": worker, "kind": kind, "seconds": seconds}
+        if job_id is not None:
+            body["id"] = job_id
+        return self.call("/v1/claim", body)["job"]
 
     def renew(self, id, worker, lease, seconds=300):
         return self.call("/v1/renew", {"id": id, "worker": worker, "lease": lease, "seconds": seconds})

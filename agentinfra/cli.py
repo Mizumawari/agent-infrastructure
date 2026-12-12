@@ -10,6 +10,21 @@ from .store import SCOPES, Store
 COMMANDS = ("serve", "token", "desired", "backup", "prune", "sweep")
 
 
+def admin_token_from_env(env):
+    """The server's admin token. INFRA_ADMIN_TOKEN is preferred; INFRA_TOKEN is
+    the legacy name, still read when INFRA_ADMIN_TOKEN is unset. Clients also
+    read INFRA_TOKEN, so an agent started from the server's environment would
+    silently act as admin; a distinct server-side name avoids that."""
+    name = "INFRA_ADMIN_TOKEN" if env.get("INFRA_ADMIN_TOKEN") else "INFRA_TOKEN"
+    token = env.get(name, "")
+    if len(token) < 32:
+        raise SystemExit(f"{name} must be at least 32 characters")
+    if name == "INFRA_TOKEN":
+        print("warning: reading the admin token from INFRA_TOKEN (legacy); "
+              "rename it to INFRA_ADMIN_TOKEN in the server environment", file=sys.stderr)
+    return token
+
+
 def _db(p):
     p.add_argument("--db", default="state/infra.db")
 
@@ -70,9 +85,7 @@ def main(argv=None):
 
     a = ap.parse_args(argv)
     if a.cmd == "serve":
-        token = os.environ.get("INFRA_TOKEN", "")
-        if len(token) < 32:
-            raise SystemExit("INFRA_TOKEN must be at least 32 characters")
+        token = admin_token_from_env(os.environ)
         return serve(a.db, a.host, a.port, token, a.allow_non_loopback, a.max_concurrency,
                      a.sweep_seconds, a.retention_days)
     store = Store(a.db)

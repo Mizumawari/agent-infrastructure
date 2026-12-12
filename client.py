@@ -81,6 +81,7 @@ def main():
     cl.add_argument("--worker", required=True)
     cl.add_argument("--kind", required=True)
     cl.add_argument("--seconds", type=int, default=300)
+    cl.add_argument("--id", help="claim only this queued job (same kind)")
 
     for name in ("renew", "finish"):
         x = sub.add_parser(name)
@@ -122,7 +123,7 @@ def main():
         elif a.action == "submit":
             out(c.submit(a.id, a.kind, a.ref, a.priority, a.max_attempts))
         elif a.action == "claim":
-            out({"job": c.claim(a.worker, a.kind, a.seconds)})
+            out({"job": c.claim(a.worker, a.kind, a.seconds, a.id)})
         elif a.action == "renew":
             out(c.renew(a.id, a.worker, a.lease, a.seconds))
         elif a.action == "finish":

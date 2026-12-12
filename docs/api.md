@@ -2,7 +2,7 @@
 All requests need `Authorization: Bearer <token>`. JSON bodies (≤32 KiB). Single trusted operator group; per-agent tokens narrow permissions but are not a multi-tenant boundary.
 
 ## Tokens and scopes
-- Admin token: `INFRA_TOKEN` env of the server (all scopes).
+- Admin token: `INFRA_ADMIN_TOKEN` env of the server (all scopes). The legacy name `INFRA_TOKEN` is still read when `INFRA_ADMIN_TOKEN` is unset, with a warning; clients read `INFRA_TOKEN`, so keeping the admin token under that name lets an agent started from the server's environment act as admin.
 - Agent tokens: `infra.py token create NAME --scopes read,work [--kinds research,backtest]`. Shown once; only a SHA-256 is stored. `token list`, `token revoke NAME`.
 - Scopes: `read` (status, jobs, events), `heartbeat`, `submit` (submit, cancel own jobs), `work` (claim, renew, finish), `admin`.
 - Identity binding: a non-admin token named `muse` may only heartbeat/claim as `muse` or `muse:<suffix>` (e.g. `muse:w1`). `--kinds` limits which job kinds it may submit/claim.
@@ -31,7 +31,7 @@ All requests need `Authorization: Bearer <token>`. JSON bodies (≤32 KiB). Sing
 
 ## Jobs (at-least-once, leased)
 - `POST /v1/jobs` `{id, kind, ref, priority=0, max_attempts=3}` — `id` is the idempotency key; identical resubmission returns `duplicate: true`, different fields → 409. Submission does not authorize execution.
-- `POST /v1/claim` `{worker, kind, seconds=300}` → `{job: {id, kind, ref, lease, expires, attempt, max_attempts}}` or `{job: null}`.
+- `POST /v1/claim` `{worker, kind, seconds=300, id?}` → `{job: {id, kind, ref, lease, expires, attempt, max_attempts}}` or `{job: null}`. With `id`, only that job is leased, and only if it is queued and of `kind`; otherwise `{job: null}`. Use it when a worker can run only a specific job (for example, it holds that job's input): an untargeted claim may lease another job, and returning it with `retry` costs that job an attempt.
 - `POST /v1/renew` `{id, worker, lease, seconds=300}` — extend a live lease (from now). Expired leases cannot be renewed.
 - `POST /v1/finish` `{id, worker, lease, status: done|retry|failed, result}` — `retry` requeues until `max_attempts`, then fails.
 - `POST /v1/cancel` `{id, reason}` — submitter or admin; works on queued or leased jobs (the lease becomes invalid).
