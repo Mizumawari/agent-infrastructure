@@ -3,9 +3,10 @@ Shared operational environment for independent agents: service registry with fre
 
 ## Quick start (local)
 ```sh
-export INFRA_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-python3 infra.py --db ./state/infra.db            # serve (admin token = INFRA_TOKEN)
-# another terminal, same INFRA_TOKEN:
+export INFRA_ADMIN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+python3 infra.py --db ./state/infra.db            # serve (admin token = INFRA_ADMIN_TOKEN)
+# another terminal; the client reads INFRA_TOKEN:
+export INFRA_TOKEN="$INFRA_ADMIN_TOKEN"
 python3 client.py heartbeat --id demo
 python3 client.py status
 MUSE=$(python3 infra.py token create muse --db ./state/infra.db --scopes read,submit,work --kinds research)

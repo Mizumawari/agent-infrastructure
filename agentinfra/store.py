@@ -325,8 +325,15 @@ class Store:
         now = time.time()
         with self.tx() as db:
             self.expire(db, now)
-            row = db.execute("SELECT * FROM jobs WHERE status='queued' AND kind=? ORDER BY priority DESC,created,id LIMIT 1",
-                             (kind,)).fetchone()
+            if b.get("id") is not None:
+                # Targeted claim: a worker that knows which job it can run
+                # (e.g. it holds that job's input) must not lease, and then
+                # retry, someone else's job; every lease costs an attempt.
+                row = db.execute("SELECT * FROM jobs WHERE id=? AND kind=? AND status='queued'",
+                                 (ident(b["id"]), kind)).fetchone()
+            else:
+                row = db.execute("SELECT * FROM jobs WHERE status='queued' AND kind=? ORDER BY priority DESC,created,id LIMIT 1",
+                                 (kind,)).fetchone()
             if not row:
                 return {"job": None}
             token = secrets.token_urlsafe(24)

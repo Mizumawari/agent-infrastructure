@@ -3,7 +3,7 @@ Public repo: generic code only. Keep host names, credentials, internal URLs, rea
 
 ## Install
 - Run unit tests on Linux, then a local HTTP smoke test with a generated token. Install under /opt/agent-infrastructure with dedicated unprivileged user/group agentinfra.
-- Create /etc/agent-infrastructure.env mode 0600 with `INFRA_TOKEN` (≥32 chars, random). This is the admin token; do not hand it to agents.
+- Create /etc/agent-infrastructure.env mode 0600 with `INFRA_ADMIN_TOKEN` (≥32 chars, random). This is the admin token; do not hand it to agents. An existing file that sets `INFRA_TOKEN` keeps working (a warning is logged); rename the variable at the next maintenance window.
 - Install `agent-infrastructure.service`, daemon-reload, enable --now only after tests. Binds 127.0.0.1; use SSH tunnel or authenticated TLS proxy. No public firewall opening. A private-network bind needs `--allow-non-loopback` and is still plain HTTP.
 - Existing databases are migrated in place on start (schema v2 adds `services.state`, `jobs.submitter`, job_events, events, tokens). Take a backup first.
 

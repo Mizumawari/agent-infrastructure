@@ -216,6 +216,19 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(s.events({})["events"][0]["type"], "service.stale")
 
 
+class AdminTokenEnvTests(unittest.TestCase):
+    def test_prefers_admin_name_and_keeps_legacy(self):
+        from agentinfra.cli import admin_token_from_env
+        a, b = "a" * 32, "b" * 32
+        self.assertEqual(admin_token_from_env({"INFRA_ADMIN_TOKEN": a, "INFRA_TOKEN": b}), a)
+        with patch("sys.stderr"):
+            self.assertEqual(admin_token_from_env({"INFRA_TOKEN": b}), b)
+        with self.assertRaises(SystemExit):
+            admin_token_from_env({"INFRA_ADMIN_TOKEN": "short"})
+        with self.assertRaises(SystemExit):
+            admin_token_from_env({})
+
+
 class HTTPTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -279,7 +292,18 @@ class HTTPTests(unittest.TestCase):
             t.join()
         self.assertEqual(wins, ["only"])
 
-    def test_worker_helper(self):
+    def test_targeted_claim_leaves_other_jobs_untouched(self):
+        self.admin.submit("a", "r", "x", priority=5)
+        self.admin.submit("b", "r", "y")
+        job = self.admin.claim("w", "r", 60, job_id="b")
+        self.assertEqual(job["id"], "b")
+        self.assertEqual(self.admin.job("a")["attempts"], 0)  # never leased
+        self.assertIsNone(self.admin.claim("w", "r", 60, job_id="b"))  # already leased
+        self.assertIsNone(self.admin.claim("w", "other", 60, job_id="a"))  # kind must match
+        self.assertIsNone(self.admin.claim("w", "r", 60, job_id="nope"))
+        self.assertEqual(self.admin.claim("w", "r", 60)["id"], "a")  # untargeted still works
+
+
         for i, ref in enumerate(["ok", "retry", "fail"]):
             self.admin.submit(f"j{i}", "r", ref, max_attempts=1)
 
