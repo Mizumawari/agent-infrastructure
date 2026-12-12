@@ -111,6 +111,14 @@ def token_hash(token):
 
 # ---- store ------------------------------------------------------------------
 
+def desired_condition(row, now):
+    if row["state"] != "active":
+        return row["state"]
+    if row["seen"] is None:
+        return "missing" if now - row["since"] > row["max_silence"] else "pending"
+    return "ok" if now - row["seen"] <= row["ttl"] else "stale"
+
+
 class Store:
     def __init__(self, path):
         self.path = str(path)
@@ -282,18 +290,7 @@ class Store:
         with self.tx(write=False) as db:
             rows = db.execute("""SELECT d.*, s.seen, s.ttl FROM desired d LEFT JOIN services s ON s.id=d.id
                 ORDER BY d.id LIMIT 1000""").fetchall()
-        out = []
-        for r in rows:
-            d = dict(r)
-            if r["state"] != "active":
-                cond = r["state"]
-            elif r["seen"] is None:
-                cond = "missing" if now - r["since"] > r["max_silence"] else "pending"
-            else:
-                cond = "ok" if now - r["seen"] <= r["ttl"] else "stale"
-            d["condition"] = cond
-            out.append(d)
-        return out
+        return [dict(row, condition=desired_condition(row, now)) for row in rows]
 
     # -- jobs --
     def submit(self, b, p=ADMIN):
@@ -404,16 +401,15 @@ class Store:
             desired = {}
             for r in db.execute("""SELECT d.state, d.since, d.max_silence, s.seen, s.ttl FROM desired d
                     LEFT JOIN services s ON s.id=d.id"""):
-                if r["state"] != "active":
-                    c = r["state"]
-                elif r["seen"] is None:
-                    c = "missing" if now - r["since"] > r["max_silence"] else "pending"
-                else:
-                    c = "ok" if now - r["seen"] <= r["ttl"] else "stale"
+                c = desired_condition(r, now)
                 desired[c] = desired.get(c, 0) + 1
+            # Counts cover the full registry even when the detail list is capped.
+            total, stale = db.execute(
+                "SELECT COUNT(*), COUNT(CASE WHEN ? - seen > ttl THEN 1 END) FROM services", (now,)
+            ).fetchone()
             return {"server_time": now, "services": services, "desired": desired,
-                    "service_count": db.execute("SELECT COUNT(*) FROM services").fetchone()[0],
-                    "stale_count": sum(not s["fresh"] for s in services),
+                    "service_count": total,
+                    "stale_count": stale,
                     "jobs": counts, "leases_overdue": overdue,
                     "last_event_seq": db.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]}
 

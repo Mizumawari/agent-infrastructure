@@ -21,6 +21,16 @@ class StoreTests(unittest.TestCase):
         self.path = Path(self.tmp.name) / "db"
         self.s = Store(self.path)
 
+    def test_stale_count_includes_services_beyond_page(self):
+        with self.s.tx() as db:
+            db.executemany("INSERT INTO services(id,host,kind,ttl,seen,metrics) VALUES(?, 'h','k',10,?, '{}')",
+                           [(f"s{i:04}", 100) for i in range(1000)] + [("z", 99)])
+        with patch(T, return_value=110):
+            status = self.s.status()
+        self.assertEqual(len(status["services"]), 1000)
+        self.assertEqual(status["service_count"], 1001)
+        self.assertEqual(status["stale_count"], 1)
+
     def test_heartbeat_freshness(self):
         with patch(T, return_value=100):
             self.s.heartbeat({"id": "s", "host": "h", "kind": "collector", "ttl": 10})

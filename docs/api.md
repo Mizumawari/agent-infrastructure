@@ -19,7 +19,7 @@ All requests need `Authorization: Bearer <token>`. JSON bodies (≤32 KiB). Sing
 ## Liveness
 - `GET /health` — process liveness, uptime.
 - `GET /ready` — database reachable, schema version.
-- `GET /v1/status` — services (first 1000, with `fresh`), counts, `stale_count`, `leases_overdue`, `last_event_seq`, server response counters.
+- `GET /v1/status` — services (first 1000, with `fresh`), registry-wide `service_count` and `stale_count`, `leases_overdue`, `last_event_seq`, server response counters.
 
 ## Services
 - `POST /v1/heartbeat` `{id, host, kind, ttl=180, metrics={}}` — server receive time is authoritative. Metrics are reporter observations, not proof. Prefer service probes (`client.py heartbeat --probe-file/--probe-url`) over host heartbeat alone.

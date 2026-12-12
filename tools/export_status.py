@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from agentinfra.store import desired_condition  # noqa: E402
 from tools.publish_export import publish  # noqa: E402
 
 
@@ -31,12 +32,7 @@ def build(db_path, now=None, only_kinds=None):
         try:
             for r in db.execute("""SELECT d.state, d.since, d.max_silence, s.seen, s.ttl
                                    FROM desired d LEFT JOIN services s ON s.id=d.id"""):
-                if r["state"] != "active":
-                    c = r["state"]
-                elif r["seen"] is None:
-                    c = "missing" if now - r["since"] > r["max_silence"] else "pending"
-                else:
-                    c = "ok" if now - r["seen"] <= r["ttl"] else "stale"
+                c = desired_condition(r, now)
                 conditions[c] = conditions.get(c, 0) + 1
         except sqlite3.OperationalError:
             pass  # pre-v3 database
