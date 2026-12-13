@@ -1,5 +1,5 @@
 # Agent Infrastructure
-Shared operational environment for independent agents: service registry with freshness, leased job queue, event feed, per-agent tokens. Not a cognitive engine, knowledge base, or trading system. Python 3.11+ / SQLite / standard library. Designed for a small VPS. Deployed and in real use since 2026-12-12 (Gateway surface measured; internal job queue/desired-state first real job completed the same day — see docs/findings-2026-12-12.md).
+Shared operational environment for independent agents: service registry with freshness, leased job queue, event feed, per-agent tokens. Not a cognitive engine, knowledge base, or trading system. Python 3.11+ / SQLite / standard library. Designed for a small VPS. Deployed and in real use since 2026-12-12 (Gateway surface measured; internal queue exercised with one synthetic job the same day — see docs/findings-2026-12-12.md).
 
 ## Quick start (local)
 ```sh
@@ -32,6 +32,8 @@ See docs/api.md, docs/operations.md, and docs/findings-2026-12-12.md (current fi
 
 On startup, completion or a wait, check stop instructions, allowed job kinds, available inputs and remaining budget. Pause the dependent step. Choose another authorized, ready job only if it can produce useful evidence within the available resources. Reserve capacity for required operations and never infer spare capacity from missing usage data.
 
+- Separate API reachability, authenticated application health and completed work. An HTTP 401 confirms a response but leaves workload health unknown. Use the existing authorized health signal and check last successful processing separately from heartbeat. Count probe traffic separately from worker failures.
+- For a claimed job, reconcile attempts, lease losses and terminal results by job ID. A successful synthetic run demonstrates the queue path only. Report real workload completions and observation time separately. Treat missing observations as unknown.
 - Check for duplicate work before submitting. Reuse a stable job ID for the same inputs and keep results idempotent across lease expiry.
 - If only one job is runnable, [claim that ID](docs/api.md). Do not claim unrelated work and return it for retry while waiting for approval. Stop processing if the lease is lost.
 - Record the blocked step, missing prerequisite, resume trigger and any independent progress in the existing task record. If nothing useful is ready, wait for the next scheduled check or input change. Avoid busy polling.
