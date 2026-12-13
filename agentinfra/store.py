@@ -471,7 +471,13 @@ class Store:
                 marks = ",".join("?" * len(chunk))
                 db.execute(f"DELETE FROM job_events WHERE job_id IN ({marks})", chunk)
                 db.execute(f"DELETE FROM jobs WHERE id IN ({marks})", chunk)
-            ev = db.execute("DELETE FROM events WHERE at<?", (cutoff,)).rowcount
+            ev = db.execute("""DELETE FROM events WHERE at<?
+                AND NOT EXISTS (
+                    SELECT 1 FROM desired d LEFT JOIN services s ON s.id=d.id
+                    WHERE d.state='active' AND s.id IS NULL
+                      AND events.type='service.missing' AND events.subject=d.id
+                      AND events.at>=d.since
+                )""", (cutoff,)).rowcount
             # Keep the last observed state of declared active/paused services.
             # Otherwise pruning turns a known stale service into a never-seen
             # service and the next sweep emits a misleading missing incident.

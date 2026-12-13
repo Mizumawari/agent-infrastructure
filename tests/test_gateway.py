@@ -207,6 +207,16 @@ class HTTP(unittest.TestCase):
         self.assertEqual(self.get("/health")[0], 200)
         self.assertLess(time.monotonic() - t0, 2)
 
+    def test_post_with_unread_body_closes_connection_cleanly(self):
+        import http.client
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("POST", "/v1/exports/status", body=b"A" * 4096,
+                     headers={"Content-Length": "4096"})
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 405)
+        self.assertEqual(resp.getheader("Connection"), "close")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,6 +45,16 @@ def _str_list(v):
     return [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
 
 
+def _count_or_str_list(v):
+    """data_catalog.py emits non-negative int counts for kinds_archived and
+    kinds_without_local_dataset; accept either that int or a list of strings."""
+    if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+        return v
+    if isinstance(v, list):
+        return [x for x in v if isinstance(x, str)]
+    return None
+
+
 _ACCESS_KEYS = {"vm", "grok_hub", "dot_repo", "external_issue"}
 _ACCESS_VALS = {"raw", "catalog+aggregate", "aggregate", "none"}
 
@@ -88,8 +98,8 @@ def _dataset(d):
         "freshness": {"latest_mtime": _s(fresh.get("latest_mtime")),
                       "age_hours": age if isinstance(age, (int, float))
                       and not isinstance(age, bool) else None},
-        "kinds_archived": _str_list(d.get("kinds_archived")),
-        "kinds_without_local_dataset": _str_list(d.get("kinds_without_local_dataset")),
+        "kinds_archived": _count_or_str_list(d.get("kinds_archived")),
+        "kinds_without_local_dataset": _count_or_str_list(d.get("kinds_without_local_dataset")),
     }
 
 
@@ -238,7 +248,7 @@ def _triple(s):
     return out
 
 
-def build_features(fact_text, fact_day):
+def build_features(fact_text, fact_day, now=None):
     rows = []
     for m in _FACT_ROW.finditer(fact_text):
         shock = [p.strip() for p in m.group("shock").split("/")]
@@ -259,7 +269,20 @@ def build_features(fact_text, fact_day):
         "day": fact_day,
         "series": rows,
     }
-    return data, (_ts(fact_day + "T21:00:00Z") if fact_day and rows else None)
+    if not (fact_day and rows):
+        return data, None
+    day_start = _ts(fact_day + "T00:00:00Z")
+    day_end = _ts(fact_day + "T21:00:00Z")
+    if day_start is None or day_end is None:
+        return data, None
+    cur = time.time() if now is None else now
+    # Same-day JST evening publishes run before 21:00Z (06:00 JST next day):
+    # clamp to cur within [day_start, day_end]. Before day_start the FACT day
+    # has not begun (09:00 JST), so keep the nominal day_end stamp: it stays
+    # in the future and publish_bundle rejects it, even seconds before
+    # day_start. After day_end the stamp stays day_end, preserving expiry.
+    stamp = min(day_end, cur) if cur >= day_start else day_end
+    return data, stamp
 
 
 def build_artifacts(dirs, limit=300):
