@@ -165,6 +165,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -185,6 +187,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if not self.server.slots.acquire(blocking=False):
+            self.close_connection = True
             return self.respond(503, {"error": "busy"})
         try:
             self._get()
@@ -193,6 +196,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get(self):
         if not self._access_ok():
+            self.close_connection = True
             if not self.server.unauth.permit("-"):
                 return self.respond(429, {"error": "rate_limited"})
             return self.respond(401, {"error": "access_required"})
@@ -201,6 +205,7 @@ class Handler(BaseHTTPRequestHandler):
         clients = self.server.clients
         name = authenticate(clients, self.headers.get("Authorization", ""))
         if not name:
+            self.close_connection = True
             if not self.server.unauth.permit("-"):
                 return self.respond(429, {"error": "rate_limited"})
             return self.respond(401, {"error": "unauthorized"})
@@ -224,10 +229,17 @@ class Handler(BaseHTTPRequestHandler):
         return self.respond(200, data, name, export)
 
     def do_POST(self):
-        # Write methods are never authenticated, so they share the unauthenticated budget.
-        if not self.server.unauth.permit("-"):
-            return self.respond(429, {"error": "rate_limited"})
-        return self.respond(405, {"error": "read_only"})
+        # Close the socket so unread request bodies cannot desync HTTP/1.1 keep-alive.
+        self.close_connection = True
+        if not self.server.slots.acquire(blocking=False):
+            return self.respond(503, {"error": "busy"})
+        try:
+            # Write methods are never authenticated, so they share the unauthenticated budget.
+            if not self.server.unauth.permit("-"):
+                return self.respond(429, {"error": "rate_limited"})
+            return self.respond(405, {"error": "read_only"})
+        finally:
+            self.server.slots.release()
 
     do_PUT = do_PATCH = do_DELETE = do_POST
 

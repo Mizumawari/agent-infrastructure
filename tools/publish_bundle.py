@@ -130,7 +130,19 @@ _DICT_PATHS = {
 }
 
 
+_OPT_INT_OR_STR_LIST = {
+    ("datasets", "*", "kinds_archived"),
+    ("datasets", "*", "kinds_without_local_dataset"),
+}
+
+
 def _scan_allowed(obj, name, path=()):
+    if path in _OPT_INT_OR_STR_LIST:
+        if obj is None or (isinstance(obj, int) and not isinstance(obj, bool) and obj >= 0):
+            return
+        if not isinstance(obj, list) or any(not isinstance(v, str) for v in obj):
+            raise ValueError(f"{name}: {'.'.join(path)} must be a non-negative int, list of strings, or null")
+        return
     if path in _LIST_ELEM and not isinstance(obj, list):
         raise ValueError(f"{name}: {'.'.join(path)} must be a list")
     if path in _DICT_PATHS and not isinstance(obj, dict):

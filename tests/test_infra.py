@@ -347,6 +347,19 @@ class HTTPTests(unittest.TestCase):
         p.write_text('{"last_success": null}')
         self.assertFalse(probe_file(p, 60, "last_success")[0])
 
+    def test_prune_does_not_refire_never_seen_missing_service(self):
+        s = self.server.store
+        s.set_desired({"id": "never:started", "max_silence": 10})
+        t0 = time.time()
+        self.assertEqual(s.sweep(now=t0 + 20)["missing"], 1)
+        seqs_before = [e["seq"] for e in s.events({})["events"] if e["subject"] == "never:started" and e["type"] == "service.missing"]
+        self.assertEqual(len(seqs_before), 1)
+        # Prune older than 1 day at t0 + 2 days: active missing dedup marker must survive
+        s.prune(1, now=t0 + 2 * 86400)
+        s.sweep(now=t0 + 2 * 86400 + 15)
+        seqs_after = [e["seq"] for e in s.events({})["events"] if e["subject"] == "never:started" and e["type"] == "service.missing"]
+        self.assertEqual(seqs_after, seqs_before)
+
 
 if __name__ == "__main__":
     unittest.main()
