@@ -67,6 +67,12 @@ class ExportRealTest(unittest.TestCase):
         # Future fact_day still returns future timestamp so publish_bundle rejects it.
         _, future_t = er.build_features(FACT, "2026-12-14", now=jst_evening)
         self.assertGreater(future_t, jst_evening + 3600)
+        # Even seconds before the FACT day starts (09:00 JST = 00:00Z), the
+        # stamp must stay well in the future, not slip inside the validator's
+        # clock-skew tolerance.
+        just_before = er._ts("2026-12-13T23:59:58Z")
+        _, t2 = er.build_features(FACT, "2026-12-14", now=just_before)
+        self.assertGreater(t2, just_before + 3600)
 
     def test_catalog_preserves_int_kinds_archived_from_data_catalog(self):
         cat = dict(CATALOG)
@@ -131,6 +137,10 @@ class PublishBundleValidateTest(unittest.TestCase):
         data, _ = er.build_catalog(cat)
         self.pb.validate({"catalog": {"data": data, "max_age_s": 86400, "data_time": time.time()}})
         bad = json.loads(json.dumps(data)) if "json" in dir() else copy_data(data)
+        # null is the exporter's "absent/invalid" marker and must validate.
+        null_data = copy_data(data)
+        null_data["datasets"][0]["kinds_archived"] = None
+        self.pb.validate({"catalog": {"data": null_data, "max_age_s": 86400, "data_time": time.time()}})
         bad["datasets"][0]["kinds_archived"] = {"smuggled": 1}
         with self.assertRaises(ValueError):
             self.pb.validate({"catalog": {"data": bad, "max_age_s": 86400, "data_time": time.time()}})

@@ -277,9 +277,11 @@ def build_features(fact_text, fact_day, now=None):
         return data, None
     cur = time.time() if now is None else now
     # Same-day JST evening publishes run before 21:00Z (06:00 JST next day):
-    # clamp to cur within [day_start, day_end] while preserving future-date
-    # rejection (cur < day_start) and multi-day expiry (cur >> day_end).
-    stamp = min(day_end, cur) if cur >= day_start else day_start
+    # clamp to cur within [day_start, day_end]. Before day_start the FACT day
+    # has not begun (09:00 JST), so keep the nominal day_end stamp: it stays
+    # in the future and publish_bundle rejects it, even seconds before
+    # day_start. After day_end the stamp stays day_end, preserving expiry.
+    stamp = min(day_end, cur) if cur >= day_start else day_end
     return data, stamp
 
 
