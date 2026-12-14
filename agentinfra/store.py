@@ -517,7 +517,8 @@ class Store:
                 "to": None if r["recipient"] is None else (r["recipient"].split(",") if "," in r["recipient"] else r["recipient"]),
                 "ref": r["ref"], "sha256": r["sha256"], "summary": r["summary"],
                 "requested_action": r["requested_action"], "context_ref": r["context_ref"], "deadline": r["deadline"],
-                "caused_by": r["caused_by"], "created_at": r["created_at"], "expires_at": r["expires_at"]}
+                "caused_by": r["caused_by"], "depth": r["depth"],
+                "created_at": r["created_at"], "expires_at": r["expires_at"]}
 
     @staticmethod
     def _targets(value):
