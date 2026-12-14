@@ -324,13 +324,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self.server.slots.acquire(blocking=False):
             return self.respond(503, {"error": "busy"})
         try:
-            if self.path.split("?", 1)[0] == "/v1/signals":
+            if self.path.split("?", 1)[0] in ("/v1/signals", "/v1/signals/ack"):
                 auth = self._auth()
                 if auth is None:
                     return
-                if self.command != "POST":  # publishing is POST only; PUT/PATCH/DELETE never reach upstream
+                if self.command != "POST":  # publishing/ack are POST only; PUT/PATCH/DELETE never reach upstream
                     return self.respond(405, {"error": "method_not_allowed"}, auth[1], "signals")
-                return self._signals(auth[0][auth[1]], auth[1], "POST")
+                ack = self.path.split("?", 1)[0] == "/v1/signals/ack"
+                return self._signals(auth[0][auth[1]], auth[1], "POST", ack=ack)
             # Other write methods are never authenticated, so they share the unauthenticated budget.
             if not self.server.unauth.permit("-"):
                 return self.respond(429, {"error": "rate_limited"})
@@ -338,15 +339,16 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self.server.slots.release()
 
-    def _signals(self, cfg, name, method):
+    def _signals(self, cfg, name, method, ack=False):
         """External signal API: authorize here, validate, then proxy to the internal API."""
         perm = cfg.get("signals", {})
-        mine = "publish" if method == "POST" else "subscribe"
+        mine = "subscribe" if ack or method != "POST" else "publish"
         if not perm.get(mine):
             return self.respond(403, {"error": "forbidden"}, name, "signals")
         if not self.server.internal_url:
             return self.respond(503, {"error": "signals_unavailable"}, name, "signals")
-        scopes = ",".join(s for s, k in (("signal", "publish"), ("subscribe", "subscribe")) if perm.get(k))
+        scopes = "subscribe" if ack else ",".join(
+            s for s, k in (("signal", "publish"), ("subscribe", "subscribe")) if perm.get(k))
         if method == "POST":
             if self.headers.get("Transfer-Encoding"):
                 return self.respond(400, {"error": "invalid_request"}, name, "signals")
@@ -358,16 +360,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(413, {"error": "too_large"}, name, "signals")
             if size < 1:
                 return self.respond(400, {"error": "invalid_request"}, name, "signals")
-            if not self.server.signal_rates.permit(name):
+            if not ack and not self.server.signal_rates.permit(name):
                 return self.respond(429, {"error": "rate_limited"}, name, "signals")
             try:
                 body = json.loads(self.rfile.read(size), parse_constant=_no_constants)
                 if not isinstance(body, dict):
                     raise ValueError("object expected")
+                if ack:
+                    # The consumer is the authenticated seat, never client input:
+                    # only {"seq": <int>} is accepted, anything else is refused.
+                    seq = body.get("seq")
+                    if set(body) != {"seq"} or not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+                        raise ValueError("ack body must be {seq: int >= 0}")
                 data = json.dumps(body, allow_nan=False).encode()
             except (ValueError, UnicodeDecodeError, RecursionError):
                 return self.respond(400, {"error": "invalid_request"}, name, "signals")
-            code, out = self._upstream("POST", "", None, data, name, scopes, 5)
+            code, out = self._upstream("POST", "/ack" if ack else "", None, data, name, scopes, 5)
             return self.respond(code, out, name, "signals")
         try:
             query = signal_query(dict(parse_qsl(urlsplit(self.path).query, keep_blank_values=True)))

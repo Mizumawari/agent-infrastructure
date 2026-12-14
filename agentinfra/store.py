@@ -710,11 +710,36 @@ class Store:
         require_owner(p, consumer)
         seq = bounded(b["seq"], 0, 2**62)
         with self.tx() as db:
+            # Never ack past the last issued seq: an oversized ack would move
+            # the cursor beyond future signals and cannot be undone (the
+            # cursor never moves backwards), silently skipping deliveries.
+            # sqlite_sequence is the AUTOINCREMENT high-water mark: it survives
+            # pruning of the latest signal and its id record.
+            top = db.execute("SELECT MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name='signals'),0),"
+                             "COALESCE((SELECT MAX(seq) FROM signals),0),"
+                             "COALESCE((SELECT MAX(seq) FROM signal_ids),0))").fetchone()[0]
+            seq = min(seq, top)
+            # MIN(...,top) also repairs an oversized cursor stored before clamping existed.
             db.execute("""INSERT INTO signal_cursors(consumer,seq,updated) VALUES(?,?,?)
-                ON CONFLICT(consumer) DO UPDATE SET seq=MAX(seq,excluded.seq), updated=excluded.updated""",
-                       (consumer, seq, time.time()))
+                ON CONFLICT(consumer) DO UPDATE SET seq=MIN(MAX(seq,excluded.seq),?), updated=excluded.updated""",
+                       (consumer, seq, time.time(), top))
             cur = db.execute("SELECT seq FROM signal_cursors WHERE consumer=?", (consumer,)).fetchone()[0]
         return {"consumer": consumer, "seq": cur}
+
+    def cursors(self, p=ADMIN):
+        """Ack cursors for every consumer (coordination metadata only).
+
+        Internal API only: the gateway does not route this and delegation
+        (act-as) is refused here, so external seats cannot read it. A seat
+        that never acked is absent from the list, which is exactly the
+        un-acked backlog a patrol needs to see.
+        """
+        require(p, "subscribe")
+        with self.tx(write=False) as db:
+            rows = db.execute("SELECT consumer,seq,updated FROM signal_cursors ORDER BY consumer").fetchall()
+            last = db.execute("SELECT COALESCE(MAX(seq),0) FROM signals").fetchone()[0]
+        return {"last_seq": last,
+                "cursors": [{"consumer": r["consumer"], "seq": r["seq"], "updated": r["updated"]} for r in rows]}
 
     def signal_stats(self, db, now):
         total, live = db.execute("SELECT COUNT(*), COUNT(CASE WHEN expires_at>? THEN 1 END) FROM signals", (now,)).fetchone()
