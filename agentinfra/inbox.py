@@ -1,4 +1,5 @@
 """Opt-in single-consumer journal. No polling daemon or automatic ACK."""
+import http.client
 import json
 import math
 import sqlite3
@@ -22,9 +23,30 @@ def _ref(value):
     return value
 
 
+# Fields the server regenerates when an ID is legitimately reissued after its retention window.
+_SERVER_FIELDS = ("seq", "created_at", "expires_at")
+_READ_ERRORS = (URLError, TimeoutError, ConnectionError, http.client.IncompleteRead)
+
+
 @contextmanager
-def inbox(path, stream):
-    """Use one private, persistent file per (server, seat, subscription)."""
+def inbox(path, stream, *, consumer, shadow=False, adopt_legacy=False):
+    """Use one private, persistent file per (server, seat, subscription).
+
+    consumer is the server-side seat that owns this cursor. It is persisted in
+    the journal and sent with every signals/ack call, so the server's owner
+    check refuses a token for another seat before any cursor write, and a
+    journal reopened with a different consumer is rejected.
+
+    shadow=True marks the file as a dry-run journal: it can never post ACK, and a
+    file created in one mode refuses to open in the other, so fixture receipts
+    cannot leak into a live cursor.
+
+    A journal written before mode/consumer markers existed is opened only if it
+    holds no history, or with adopt_legacy=True after an audit confirmed that
+    its history belongs to this consumer and mode (recorded in meta).
+    """
+    mode = "shadow" if shadow else "live"
+    consumer = _ref(consumer)
     path = Path(path)
     with path.with_name(path.name + ".lock").open("a+b") as lock:
         if not _try_lock(lock):
@@ -38,32 +60,64 @@ def inbox(path, stream):
                     first INTEGER PRIMARY KEY, last INTEGER, event TEXT, proof TEXT);
                 CREATE TABLE IF NOT EXISTS events(
                     id TEXT PRIMARY KEY, payload TEXT, disposition TEXT, proof TEXT);
+                CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
             """)
             with db:
                 db.execute("INSERT OR IGNORE INTO cursor VALUES (1,?,0,0)", (_ref(stream),))
                 if db.execute("SELECT stream FROM cursor").fetchone()[0] != stream:
                     raise ValueError("wrong stream")
-            yield Journal(db)
+                meta = dict(db.execute("SELECT key,value FROM meta WHERE key IN ('mode','consumer')"))
+                if len(meta) < 2 and _has_history(db):
+                    # Unmarked history may be shadow receipts or another seat's cursor.
+                    if not adopt_legacy:
+                        raise ValueError("legacy journal with history; audit it, then pass adopt_legacy=True")
+                    db.execute("INSERT OR IGNORE INTO meta VALUES ('adopted_legacy',?)",
+                               (json.dumps(dict(mode=mode, consumer=consumer, at=time.time())),))
+                db.execute("INSERT OR IGNORE INTO meta VALUES ('mode',?)", (mode,))
+                db.execute("INSERT OR IGNORE INTO meta VALUES ('consumer',?)", (consumer,))
+                meta = dict(db.execute("SELECT key,value FROM meta WHERE key IN ('mode','consumer')"))
+                if meta["mode"] != mode:
+                    raise ValueError("journal mode mismatch; use a separate path for shadow runs")
+                if meta["consumer"] != consumer:
+                    raise ValueError("journal belongs to a different consumer")
+            yield Journal(db, shadow, consumer)
         finally:
             db.close()
 
 
+def _has_history(db):
+    if db.execute("SELECT received OR acked FROM cursor").fetchone()[0]:
+        return True
+    return any(db.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone() for t in ("events", "spans"))
+
+
 class Journal:
-    def __init__(self, db):
+    def __init__(self, db, shadow, consumer):
         self.db = db
+        self.shadow = shadow
+        self.consumer = consumer
+        self._client = None
+
+    def _bind(self, client):
+        """One client object per journal session: the cursor belongs to one seat."""
+        if self._client is None:
+            self._client = client
+        elif client is not self._client:
+            raise ValueError("journal is bound to a different client in this session")
 
     def positions(self):
         return self.db.execute("SELECT received,acked FROM cursor").fetchone()
 
     def receive(self, client, wait=0, *, retry_read=False):
         """One long poll. Commit the entire page and receipt cursor together."""
+        self._bind(client)
         after, _ = self.positions()
         try:
-            page = client.signals(after=after, wait=wait, limit=100)
-        except (URLError, TimeoutError, ConnectionError):
+            page = client.signals(after=after, wait=wait, limit=100, consumer=self.consumer)
+        except _READ_ERRORS:
             if not retry_read:
                 raise
-            page = client.signals(after=after, wait=0, limit=100)
+            page = client.signals(after=after, wait=0, limit=100, consumer=self.consumer)
         end = _seq(page["next_after"])
         items = page["signals"]
         if end < after or not isinstance(items, list):
@@ -82,8 +136,10 @@ class Journal:
                 old = self.db.execute("SELECT payload FROM events WHERE id=?", (key,)).fetchone()
                 if old:
                     # Never silently merge a reissued ID with changed semantics.
+                    # Server-regenerated fields are ignored; the first stored copy is kept.
                     prior = json.loads(old[0])
-                    if {**prior, "seq": n} != item:
+                    strip = lambda d: {k: v for k, v in d.items() if k not in _SERVER_FIELDS}
+                    if strip(prior) != strip(item):
                         raise ValueError("event ID reused with changed data")
                 else:
                     self.db.execute("INSERT INTO events VALUES (?,?,NULL,NULL)", (key, body))
@@ -111,9 +167,12 @@ class Journal:
             if changed.rowcount != 1:
                 raise ValueError("not an unresolved range")
 
+    def _pending_rows(self):
+        return self.db.execute(
+            "SELECT rowid,payload FROM events WHERE disposition IS NULL ORDER BY rowid").fetchall()
+
     def pending(self):
-        return [json.loads(r[0]) for r in self.db.execute(
-            "SELECT payload FROM events WHERE disposition IS NULL ORDER BY rowid")]
+        return [json.loads(r[1]) for r in self._pending_rows()]
 
     def finish(self, key, disposition, proof):
         if disposition not in ("returned", "no_action", "superseded"):
@@ -130,11 +189,24 @@ class Journal:
 
         lookup and deliver return an immutable receipt reference, or None to defer.
         deliver must implement put-if-absent keyed by event_id at the destination.
+        limit bounds attempts (each calls lookup and maybe deliver), not
+        completions, so deferred or expired items cannot make a turn unbounded.
+        Attempts rotate round-robin from a persisted position, so with N pending
+        every item is attempted within ceil(N / limit) turns even if the oldest
+        stay deferred. ACK order is unaffected. Returns the number finished.
         """
         if type(limit) is not int or limit < 1:
             raise ValueError("invalid limit")
+        rows = self._pending_rows()
+        row = self.db.execute("SELECT value FROM meta WHERE key='rr'").fetchone()
+        last = int(row[0]) if row else 0
+        split = next((i for i, r in enumerate(rows) if r[0] > last), len(rows))
         count = 0
-        for item in self.pending():
+        for rowid, body in (rows[split:] + rows[:split])[:limit]:
+            item = json.loads(body)
+            # Advance before the attempt so a raising callback cannot pin the rotation.
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO meta VALUES ('rr',?)", (str(rowid),))
             key = item["event_id"]
             proof = lookup(key)
             if proof is None and item["expires_at"] > time.time():
@@ -142,8 +214,6 @@ class Journal:
             if proof is not None:
                 self.finish(key, "returned", proof)
                 count += 1
-                if count >= limit:
-                    break
         return count
 
     def on_wake(self, client, lookup, deliver, *, wait=0, limit=100):
@@ -164,10 +234,14 @@ class Journal:
 
     def flush_ack(self, client):
         """Explicit, retryable final step. No work dispatch on ACK retry."""
+        if self.shadow:
+            raise PermissionError("shadow journal never posts ACK")
+        self._bind(client)
         target = self.ack_target()
         if target == self.positions()[1]:
             return target
-        if _seq(client.ack(target)["seq"]) != target:
+        reply = client.ack(target, consumer=self.consumer)
+        if reply.get("consumer", self.consumer) != self.consumer or _seq(reply["seq"]) != target:
             raise ValueError("cursor mismatch; reconcile before continuing")
         with self.db:
             self.db.execute("UPDATE cursor SET acked=?", (target,))
