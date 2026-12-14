@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the dot wake adapter every 30 seconds
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=30s
+# Default accuracy (1 min) would coarsen a 30 s interval.
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

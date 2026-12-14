@@ -1,0 +1,36 @@
+[Unit]
+Description=dot wake adapter: turn new decision signals for ext:dot into one signal for Muse
+After=agent-infrastructure.service
+
+[Service]
+Type=oneshot
+# Seat dot-wake-adapter (token scope: signal only). Reads the internal DB read-only,
+# publishes to the loopback API only. No mail/GitHub credential on this host.
+User=agentinfra
+Group=agentinfra
+WorkingDirectory=/opt/agent-infrastructure
+# Holds DOT_WAKE_TOKEN only; root:root 0600 (systemd reads it as root before dropping to User=).
+EnvironmentFile=/etc/agent-infrastructure/dot-wake.env
+# State file and its .lock in a directory of their own: /var/lib/agent-dot-wake, created and owned by User=.
+StateDirectory=agent-dot-wake
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -m agentinfra.dot_wake --db /var/lib/agent-infrastructure/infra.db --state /var/lib/agent-dot-wake/state.json
+TimeoutStartSec=30
+MemoryMax=64M
+CPUQuota=10%
+NoNewPrivileges=true
+ProtectSystem=strict
+# Writable: StateDirectory= above, and the DB directory except infra.db and backup/. It is opened
+# only because SQLite must create the WAL sidecars (-wal/-shm) there: the store opens a connection per
+# transaction, so between requests the sidecars do not exist, and a mode=ro reader on a read-only
+# directory fails with "unable to open database file" (measured 2026-12-14, SQLite 3.45). systemd does
+# not narrow this to the sidecars: any other file in the directory, existing -wal/-shm included, is
+# writable by this unit. Only the code (mode=ro, no other file access there) keeps it from writing.
+ReadWritePaths=/var/lib/agent-infrastructure
+ReadOnlyPaths=/var/lib/agent-infrastructure/infra.db -/var/lib/agent-infrastructure/backup
+ProtectHome=true
+PrivateTmp=true
+# Loopback API only (no PrivateNetwork: it would hide the host's 127.0.0.1:8765).
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
