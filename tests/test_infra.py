@@ -572,6 +572,21 @@ class SignalTests(unittest.TestCase):
         self.s = Store(self.path)  # restart
         self.assertEqual([x["event_id"] for x in self.s.signals({}, Principal("muse", frozenset({"subscribe"}), None))["signals"]], ["k2"])
 
+    def test_cursors_lists_ack_backlog(self):
+        self.dot.publish("c1", "note.posted", "r", to="muse")
+        self.dot.publish("c2", "note.posted", "r", to="grok")
+        sub = Principal("muse", frozenset({"subscribe"}), None)
+        self.assertEqual(self.s.cursors(sub), {"last_seq": 2, "cursors": []})  # never acked = absent
+        self.s.ack({"seq": 1}, sub)
+        self.s.ack({"seq": 2}, Principal("grok", frozenset({"subscribe"}), None))
+        out = self.s.cursors(sub)
+        self.assertEqual(out["last_seq"], 2)
+        self.assertEqual([(c["consumer"], c["seq"]) for c in out["cursors"]],
+                         [("grok", 2), ("muse", 1)])
+        self.assertTrue(all(isinstance(c["updated"], float) for c in out["cursors"]))
+        with self.assertRaises(Exception):  # subscribe scope required
+            self.s.cursors(Principal("muse", frozenset({"signal"}), None))
+
     def test_long_poll_timeout_and_wakeup(self):
         t0 = time.monotonic()
         r = self.muse.signals(after=0, wait=1)

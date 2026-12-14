@@ -116,6 +116,10 @@ class Client:
             body["consumer"] = consumer
         return self.call("/v1/signals/ack", body)
 
+    def cursors(self):
+        """All consumers' ack cursors + last_seq (internal API, subscribe scope)."""
+        return self.call("/v1/signals/cursors")
+
 
 try:
     import fcntl

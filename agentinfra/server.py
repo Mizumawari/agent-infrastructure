@@ -115,6 +115,8 @@ class Handler(BaseHTTPRequestHandler):
                 return "/v1/events", lambda: s.events(query, p)
             if path == "/v1/signals":
                 return "/v1/signals", lambda: self._poll(query, p)
+            if path == "/v1/signals/cursors":
+                return "/v1/signals/cursors", lambda: s.cursors(p)
             if path.startswith("/v1/jobs/"):
                 rest = path.removeprefix("/v1/jobs/")
                 if rest.endswith("/events"):
@@ -154,7 +156,7 @@ class Handler(BaseHTTPRequestHandler):
             url = urlsplit(self.path)
             act_as = self.headers.get("X-Infra-Act-As")
             if act_as is not None:
-                if url.path != "/v1/signals":  # delegation reaches the signal endpoint only
+                if url.path not in ("/v1/signals", "/v1/signals/ack"):  # delegation reaches signals + ack only
                     raise Forbidden("delegation not allowed here")
                 p = delegate(p, act_as, self.headers.get("X-Infra-Act-Scopes", ""))
                 principal += ">" + p.name

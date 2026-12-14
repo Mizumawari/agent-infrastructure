@@ -372,6 +372,26 @@ class SignalsHTTP(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.store.create_token(name, ["signal"])
 
+    def test_external_ack(self):
+        # subscribe permission is required; publish-only / no-perm clients cannot ack
+        for who in ("none", "writer"):
+            self.assertEqual(self.ext(who, "/v1/signals/ack", {"seq": 1})[0], 403, who)
+        code, out = self.ext("dot", "/v1/signals/ack", {"seq": 7})
+        self.assertEqual((code, out), (200, {"consumer": "ext:dot", "seq": 7}))
+        code, out = self.ext("reader", "/v1/signals/ack", {"seq": 3})
+        self.assertEqual((code, out["consumer"]), (200, "ext:reader"))
+        # cursor never moves backwards, and the consumer cannot be chosen by the client
+        self.assertEqual(self.ext("dot", "/v1/signals/ack", {"seq": 1})[1]["seq"], 7)
+        for bad in ({"seq": 8, "consumer": "muse"}, {"seq": "8"}, {"seq": -1}, {"seq": True}, {}, {"consumer": "muse"}):
+            self.assertEqual(self.ext("dot", "/v1/signals/ack", bad)[0], 400, bad)
+        # ack is POST-only and the cursor list is not exposed externally
+        self.assertEqual(self.call(self.base, "/v1/signals/ack", self.tokens["dot"], {"seq": 9}, method="PUT")[0], 405)
+        self.assertEqual(self.ext("dot", "/v1/signals/cursors")[0], 404)
+        # delegation reaches ack but not the cursor list on the internal API
+        act = {"X-Infra-Act-As": "ext:dot", "X-Infra-Act-Scopes": "subscribe"}
+        self.assertEqual(self.call(self.iurl, "/v1/signals/ack", self.proxy, {"seq": 9}, act)[0], 200)
+        self.assertEqual(self.call(self.iurl, "/v1/signals/cursors", self.proxy, headers=act)[0], 403)
+
     def test_signals_are_post_only(self):
         for m in ("PUT", "PATCH", "DELETE"):
             self.assertEqual(self.call(self.base, "/v1/signals", self.tokens["dot"], self.sig("m1"), method=m)[0], 405, m)

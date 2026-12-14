@@ -132,6 +132,12 @@ def main():
     sw.add_argument("--wait", type=int, default=25)
     sw.add_argument("--topic")
 
+    ak = sub.add_parser("ack", help="record the server-side ack cursor (processed up to seq)")
+    ak.add_argument("--seq", type=int, required=True)
+    ak.add_argument("--consumer", help="default: token name")
+
+    sub.add_parser("cursors", help="list every consumer's ack cursor (patrol / backlog check)")
+
     a = p.parse_args()
     c = Client()
     try:
@@ -161,6 +167,10 @@ def main():
                           requested_action=a.requested_action, context_ref=a.context_ref, deadline=a.deadline))
         elif a.action == "signals":
             consume_signals(c, out, a.cursor_file, a.wait, a.topic)
+        elif a.action == "ack":
+            out(c.ack(a.seq, a.consumer))
+        elif a.action == "cursors":
+            out(c.cursors())
     except APIError as e:
         raise SystemExit(str(e))
 
