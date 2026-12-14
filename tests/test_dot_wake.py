@@ -1,4 +1,5 @@
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -26,13 +27,13 @@ NIGHT = datetime(2026, 12, 14, 23, 0, tzinfo=dw.JST).timestamp()    # 23:00 JST
 
 
 class Recorder:
-    def __init__(self, fail=False, duplicate=False):
-        self.bodies, self.fail, self.duplicate = [], fail, duplicate
+    def __init__(self, fail=False, duplicate=False, status=503):
+        self.bodies, self.fail, self.duplicate, self.status = [], fail, duplicate, status
 
     def __call__(self, body):
-        self.bodies.append(body)
+        self.bodies.append(json.loads(json.dumps(body)))
         if self.fail:
-            raise dw.PublishError("HTTP 503: down")
+            raise dw.PublishError(f"HTTP {self.status}: refused", self.status)
         return {"event_id": body["event_id"], "seq": 99, "duplicate": self.duplicate}
 
 
@@ -119,7 +120,7 @@ class DotWakeTests(unittest.TestCase):
         b = pub.bodies[0]
         self.assertEqual(b["event_id"], f"dot-wake-{first}-{last}")
         self.assertEqual((b["type"], b["to"], b["ref"], b["caused_by"]),
-                         ("review.requested", "muse", "repo:bot-workspace#29", "evt-a"))
+                         ("review.requested", "muse", "dot-wake", "evt-a"))
         self.assertIn("2件", b["summary"])
         self.assertEqual(b["context_ref"], "evt-a evt-b")
         self.assertLessEqual(len(b["requested_action"]), 140)
@@ -128,6 +129,7 @@ class DotWakeTests(unittest.TestCase):
         self.assertEqual(st["last_wake_at"], DAY)
         self.assertEqual(st["history"][0]["first_seq"], first)
         self.assertEqual(st["history"][0]["last_seq"], last)
+        self.assertIsNone(st["pending"])
         # next round: only the trailing noise remains -> idle, cursor to top, no publish
         code, rep = dw.run(self.db, self.state, pub, now=DAY + 30)
         self.assertEqual((rep["action"], rep["cursor"]), ("idle", 4))
@@ -144,12 +146,31 @@ class DotWakeTests(unittest.TestCase):
         self.assertLessEqual(len(b["context_ref"]), 200)
         self.assertEqual(b["event_id"], "dot-wake-1-40")
 
-    def test_ref_fallback(self):
+    def test_ref_is_fixed_and_body_fits_the_api_cap(self):
         self.init()
-        self.add("e", ref="")
-        pub = Recorder()
-        dw.run(self.db, self.state, pub, now=DAY)
-        self.assertEqual(pub.bodies[0]["ref"], "dot-wake")
+        for i in range(30):  # worst case: 100-char ids, 2000-char refs
+            self.add(f"{i:03}-" + "x" * 96, ref="r" * 2000)
+        body = dw.build_wake(dw.scan(self.db, 0, DAY)[1])
+        self.assertEqual(body["ref"], "dot-wake")
+        self.assertEqual(body["caused_by"], "000-" + "x" * 96)
+        self.assertLessEqual(dw.body_size(body), dw.BODY_BUDGET)
+        self.assertLess(dw.BODY_BUDGET, 2048)
+
+    def test_oversized_body_is_shrunk(self):
+        self.init()
+        for i in range(5):
+            self.add(f"evt-{i}")
+        targets = dw.scan(self.db, 0, DAY)[1]
+        full = dw.build_wake(targets)
+        with patch.object(dw, "BODY_BUDGET", dw.body_size(full) - 50):
+            small = dw.build_wake(targets)
+            self.assertLessEqual(dw.body_size(small), dw.BODY_BUDGET)
+            self.assertEqual(small["event_id"], full["event_id"])
+            self.assertIn("caused_by", small)
+        with patch.object(dw, "BODY_BUDGET", 1):  # below anything clipping can reach: minimal body
+            tiny = dw.build_wake(targets)
+            self.assertEqual(set(tiny) - {"event_id", "type", "to", "ref", "summary", "requested_action"}, set())
+            self.assertEqual(tiny["summary"], "ext:dot宛て判断系合図 5件")
 
     def test_night_does_nothing_and_keeps_cursor(self):
         self.init()
@@ -188,15 +209,116 @@ class DotWakeTests(unittest.TestCase):
     def test_failure_keeps_cursor_and_retries_same_event_id(self):
         self.init()
         self.add("e1")
-        before = Path(self.state).read_bytes()
-        code, rep = dw.run(self.db, self.state, Recorder(fail=True), now=DAY)
-        self.assertEqual((code, rep["action"]), (1, "publish_failed"))
-        self.assertEqual(Path(self.state).read_bytes(), before)
+        failing = Recorder(fail=True)
+        code, rep = dw.run(self.db, self.state, failing, now=DAY)
+        self.assertEqual((code, rep["action"], rep["resend"]), (1, "publish_failed", False))
+        st = self.state_data()
+        self.assertEqual(st["cursor"], 0)
+        self.assertEqual(st["pending"]["body"], failing.bodies[0])
+        self.assertEqual(st["history"], [])
         pub = Recorder(duplicate=True)  # e.g. the first try landed but the answer was lost
         code, rep = dw.run(self.db, self.state, pub, now=DAY + 30)
-        self.assertEqual((code, rep["action"], rep["duplicate"]), (0, "woke", True))
-        self.assertEqual(pub.bodies[0]["event_id"], rep["event_id"])
+        self.assertEqual((code, rep["action"], rep["duplicate"], rep["resend"]), (0, "woke", True, True))
+        self.assertEqual(pub.bodies, failing.bodies)
         self.assertEqual(self.state_data()["cursor"], 1)
+        self.assertIsNone(self.state_data()["pending"])
+
+    def test_lost_answer_resends_identical_body_despite_new_and_expired_targets(self):
+        """Codex High1: published, then the answer/state write is lost; targets change meanwhile."""
+        self.init()
+        self.add("e1", expires=DAY + 60)
+        self.add("e2")
+        pub = Recorder()
+        real_save, calls = dw.save_state, []
+
+        def save_then_crash(path, state):
+            calls.append(1)
+            if len(calls) == 2:  # 1st = pending, 2nd = completion after a successful publish
+                raise OSError("disk full")
+            real_save(path, state)
+
+        with patch.object(dw, "save_state", save_then_crash), self.assertRaises(OSError):
+            dw.run(self.db, self.state, pub, now=DAY)
+        self.assertEqual(len(pub.bodies), 1)
+        sent = pub.bodies[0]
+        self.assertEqual(sent["event_id"], "dot-wake-1-2")
+        self.assertEqual(self.state_data()["pending"]["body"], sent)
+        self.add("e3")  # new target arrives; e1 expires before the next run
+        code, rep = dw.run(self.db, self.state, pub, now=DAY + 120)
+        self.assertEqual((rep["action"], rep["resend"], rep["count"]), ("woke", True, 2))
+        self.assertEqual(pub.bodies[1], sent)  # same event_id and content -> API answers duplicate
+        self.assertEqual(self.state_data()["cursor"], 2)
+        code, rep = dw.run(self.db, self.state, pub, now=DAY + 150)
+        self.assertEqual((rep["action"], rep["event_id"], rep["resend"]), ("woke", "dot-wake-3-3", False))
+        self.assertEqual(len(self.state_data()["history"]), 2)
+
+    def test_pending_resend_is_not_blocked_by_rate_limit_but_waits_for_morning(self):
+        self.init()
+        st = self.state_data()
+        st["history"] = [{"event_id": f"w{i}", "at": DAY - 60} for i in range(6)]
+        st["pending"] = {"body": {"event_id": "dot-wake-1-1"}, "first_seq": 1, "last_seq": 1,
+                         "count": 1, "created_at": DAY - 90}
+        dw.save_state(self.state, st)
+        self.add("e1")
+        pub = Recorder()
+        code, rep = dw.run(self.db, self.state, pub, now=NIGHT)
+        self.assertEqual((rep["action"], rep["resend"]), ("night", True))
+        self.assertEqual(pub.bodies, [])
+        code, rep = dw.run(self.db, self.state, pub, now=DAY)
+        self.assertEqual((rep["action"], rep["resend"]), ("woke", True))
+        self.add("e2")  # a fresh batch is still held by the limit
+        self.assertEqual(dw.run(self.db, self.state, pub, now=DAY + 30)[1]["action"], "rate_limited")
+        self.assertEqual(len(pub.bodies), 1)
+
+    def test_permanent_refusal_is_recorded_and_skipped(self):
+        """Codex High2: a 400/413 must not be resent forever and block later targets."""
+        self.init()
+        self.add("e1")
+        bad = Recorder(fail=True, status=413)
+        code, rep = dw.run(self.db, self.state, bad, now=DAY)
+        self.assertEqual((code, rep["action"], rep["cursor"]), (1, "rejected", 1))
+        st = self.state_data()
+        self.assertIsNone(st["pending"])
+        self.assertIn("413", st["history"][-1]["rejected"])
+        self.assertIsNone(st["last_wake_at"])
+        self.add("e2")
+        pub = Recorder()
+        code, rep = dw.run(self.db, self.state, pub, now=DAY + 30)
+        self.assertEqual((rep["action"], rep["event_id"]), ("woke", "dot-wake-2-2"))
+        self.assertEqual(len(bad.bodies), 1)
+        for k, status in enumerate((401, 403, 429, 500, None), 1):  # transient or configuration: keep and resend
+            self.add(f"t{status}")
+            at = DAY + k * 3700  # out of the previous wake's rate window
+            code, rep = dw.run(self.db, self.state, Recorder(fail=True, status=status), now=at)
+            self.assertEqual(rep["action"], "publish_failed", status)
+            self.assertIsNotNone(self.state_data()["pending"])
+            self.assertEqual(dw.run(self.db, self.state, Recorder(), now=at + 30)[1]["action"], "woke")
+
+    def test_concurrent_run_exits_quietly(self):
+        self.init()
+        self.add("e1")
+        before = Path(self.state).read_bytes()
+        fd = os.open(self.state + ".lock", os.O_RDWR | os.O_CREAT)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            pub = Recorder()
+            self.assertEqual(dw.run(self.db, self.state, pub, now=DAY), (0, {"action": "locked"}))
+            self.assertEqual(pub.bodies, [])
+            self.assertEqual(Path(self.state).read_bytes(), before)
+            # dry-run does not write, so it does not need the lock
+            self.assertEqual(dw.run(self.db, self.state, now=DAY, dry_run=True)[1]["action"], "dry_run")
+        finally:
+            os.close(fd)
+        self.assertEqual(dw.run(self.db, self.state, pub, now=DAY)[1]["action"], "woke")
+
+    def test_init_cursor_drops_pending(self):
+        self.init()
+        self.add("e1")
+        dw.run(self.db, self.state, Recorder(fail=True), now=DAY)
+        self.assertIsNotNone(self.state_data()["pending"])
+        self.add("e2")
+        self.assertEqual(self.init()[1]["cursor"], 2)
+        self.assertIsNone(self.state_data()["pending"])
 
     def test_dry_run_changes_nothing(self):
         self.add("old")
@@ -246,6 +368,14 @@ class DotWakeTests(unittest.TestCase):
             self.assertEqual(dw.main(["--db", self.db, "--state", self.state]), 2)
             self.assertEqual(self.state_data()["cursor"], 1)
 
+    def test_cli_db_unavailable_exits_1(self):
+        self.init()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), patch.dict(os.environ, {"DOT_WAKE_TOKEN": "t", "DOT_WAKE_NOW": str(DAY)}):
+            code = dw.main(["--db", str(Path(self.tmp.name) / "missing.db"), "--state", self.state])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(err.getvalue())["action"], "db_unavailable")
+
 
 class DotWakeEndToEnd(unittest.TestCase):
     """Real store + HTTP API: the wake body passes validation and reaches muse."""
@@ -282,6 +412,27 @@ class DotWakeEndToEnd(unittest.TestCase):
         self.assertIsNone(wake[0]["caused_by"])
         # Resend of the same body is a duplicate, i.e. success.
         self.assertTrue(pub(dw.build_wake([{"seq": 1, "event_id": "evt-review-1", "ref": "repo:agent-infrastructure#7"}]))["duplicate"])
+
+    def test_long_ids_and_refs_pass_the_real_api(self):
+        dw.run(str(self.dbpath), self.state, now=DAY, init_cursor=True)
+        for i in range(20):  # refs as long as the source signal's own 2048-byte cap allows
+            self.muse.publish(f"{i:03}-" + "x" * 96, "review.requested", "r" * 1700, to="ext:dot",
+                              requested_action="review")
+        pub = dw.api_publisher(self.url, self.token)
+        code, rep = dw.run(str(self.dbpath), self.state, pub, now=DAY)
+        self.assertEqual((code, rep["action"], rep["count"]), (0, "woke", 20))
+        wake = [x for x in self.muse.signals(after=0)["signals"] if x["event_id"].startswith("dot-wake-")]
+        self.assertEqual([w["ref"] for w in wake], ["dot-wake"])
+
+    def test_api_refusal_status_is_carried(self):
+        pub = dw.api_publisher(self.url, self.token)
+        with self.assertRaises(dw.PublishError) as cm:
+            pub({**dw.build_wake([{"seq": 1, "event_id": "a", "ref": "r"}]), "summary": "s" * 3000})
+        self.assertEqual(cm.exception.status, 413)
+        self.assertTrue(cm.exception.permanent)
+        with self.assertRaises(dw.PublishError) as cm:
+            dw.api_publisher(self.url, "wrong-token")(dw.build_wake([{"seq": 2, "event_id": "b", "ref": "r"}]))
+        self.assertFalse(cm.exception.permanent)
 
 
 if __name__ == "__main__":

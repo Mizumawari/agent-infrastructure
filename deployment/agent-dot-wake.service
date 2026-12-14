@@ -11,14 +11,21 @@ Group=agentinfra
 WorkingDirectory=/opt/agent-infrastructure
 # Holds DOT_WAKE_TOKEN only; root:root 0600 (systemd reads it as root before dropping to User=).
 EnvironmentFile=/etc/agent-infrastructure/dot-wake.env
-ExecStart=/usr/bin/python3 -m agentinfra.dot_wake --db /var/lib/agent-infrastructure/infra.db --state /var/lib/agent-infrastructure/dot-wake-state.json
+# State file and its .lock in a directory of their own: /var/lib/agent-dot-wake, created and owned by User=.
+StateDirectory=agent-dot-wake
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -m agentinfra.dot_wake --db /var/lib/agent-infrastructure/infra.db --state /var/lib/agent-dot-wake/state.json
 TimeoutStartSec=30
 MemoryMax=64M
 CPUQuota=10%
 NoNewPrivileges=true
 ProtectSystem=strict
-# DB dir must be writable for SQLite WAL -shm/-wal sidecars even with mode=ro; the state file lives there too.
+# Writable: StateDirectory= above, and the DB directory only because SQLite must create the WAL
+# sidecars (-wal/-shm) there. The store opens a connection per transaction, so between requests the
+# sidecars do not exist, and a mode=ro reader on a read-only directory fails with "unable to open
+# database file" (measured 2026-12-14, SQLite 3.45). The DB file itself and the backups are read-only.
 ReadWritePaths=/var/lib/agent-infrastructure
+ReadOnlyPaths=/var/lib/agent-infrastructure/infra.db -/var/lib/agent-infrastructure/backup
 ProtectHome=true
 PrivateTmp=true
 # Loopback API only (no PrivateNetwork: it would hide the host's 127.0.0.1:8765).
