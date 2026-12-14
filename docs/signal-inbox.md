@@ -29,6 +29,12 @@ is refused by the server's owner check before any cursor is read or written,
 even on the first call of a new session. Within one session the journal also
 binds the first client object and rejects any other.
 
+Through the external gateway (e.g. dot), use `consumer="ext:<client name>"`,
+the seat the gateway authenticates. The gateway accepts `consumer` on
+`GET /v1/signals` and `POST /v1/signals/ack` only when it equals that seat
+exactly, strips it, and lets the upstream seat come from its act-as header; any
+other value is 400 before the internal API is called, so no cursor moves.
+
 A journal created before mode/consumer markers existed opens normally only if it
 holds no history. Otherwise (live or shadow) it is refused until an audit has
 confirmed which seat and mode its receipts belong to; then open it once with
