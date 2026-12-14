@@ -32,14 +32,16 @@ TYPES = ("review.requested", "bundle.accepted", "bundle.rejected", "bundle.confl
          "bundle.quarantine", "dataset.registered", "job.done")
 JST = timezone(timedelta(hours=9))
 DAY_START, DAY_END = (6, 30), (21, 30)     # JST, [start, end)
-RATE = (6, 3600)                           # at most 6 wakes per rolling hour
+RATE = (6, 3600)                           # at most 6 wakes per rolling hour (by time the API accepted them)
 HISTORY_KEEP = 100
 DEFAULT_API = "http://127.0.0.1:8765"
 ACTION = "dot起動変換: [DOT-WAKE]メールを1通送る。手順docs/DOT-WAKE-ADAPTER-2026-12-14.md（bot-workspace）"
 MAX_SUMMARY, MAX_ACTION, MAX_CONTEXT = 280, 140, 200
 WAKE_REF = "dot-wake"                      # fixed: a target's ref may be up to 2000 chars
 BODY_BUDGET = MAX_SIGNAL_BYTES - 128       # serialized body cap, kept under the API's 413 limit
-PERMANENT = (400, 413)                     # content refusals: resending the same body cannot succeed
+# Refusals that resending the same body can never get past: content (400/413), and 409 for an
+# event_id held by another publisher ("event_id unavailable"; our own "reused" 409 is a duplicate).
+PERMANENT = (400, 409, 413)
 
 
 class PublishError(Exception):
@@ -239,8 +241,7 @@ def _round(db, state_path, publish, now, dry_run, init_cursor):
                 state["cursor"] = top
                 save_state(state_path, state)
             return 0, {"action": "idle", "cursor": state["cursor"]}
-        recent = [h for h in state.get("history", []) if h.get("at", 0) > now - RATE[1]]
-        if len(recent) >= RATE[0]:
+        if len(recent_wakes(state, now)) >= RATE[0]:
             return 0, {"action": "rate_limited", "cursor": cursor, "pending": len(targets)}
         # Commit to this exact body before sending: if the publish lands but its answer or the
         # state write below is lost, the next run resends this body, not a rebuilt one.
@@ -253,8 +254,9 @@ def _round(db, state_path, publish, now, dry_run, init_cursor):
         resend = True  # already admitted by the rate limit when it was created
 
     body = pending["body"]
-    entry = {"event_id": body["event_id"], "at": now, "first_seq": pending["first_seq"],
+    entry = {"event_id": body["event_id"], "first_seq": pending["first_seq"],
              "last_seq": pending["last_seq"], "count": pending["count"]}
+    t0 = time.monotonic()
     try:
         res = publish(body)
     except PublishError as e:
@@ -263,14 +265,24 @@ def _round(db, state_path, publish, now, dry_run, init_cursor):
                        "resend": resend, "error": str(e)}
         # The API refuses this content for good; resending every 30 s would block every later
         # target. Record it, skip past it (exit 1 so the journal shows it).
-        _finish(state_path, state, pending, {**entry, "rejected": str(e)[:200]}, wake_at=None)
+        _finish(state_path, state, pending, {**entry, "at": now + (time.monotonic() - t0),
+                                             "rejected": str(e)[:200]}, wake_at=None)
         return 1, {"action": "rejected", "cursor": pending["last_seq"], "event_id": body["event_id"],
                    "error": str(e)}
 
+    # The rate window counts a wake from the moment the API accepted it, i.e. after publish returned
+    # (a slow or retried call must not backdate it), not from when the pending batch was created.
+    sent_at = now + (time.monotonic() - t0)
     dup = bool(res.get("duplicate"))
-    _finish(state_path, state, pending, {**entry, "duplicate": dup}, wake_at=now)
+    _finish(state_path, state, pending, {**entry, "at": sent_at, "duplicate": dup}, wake_at=sent_at)
     return 0, {"action": "woke", "cursor": pending["last_seq"], "event_id": body["event_id"],
                "count": pending["count"], "duplicate": dup, "resend": resend}
+
+
+def recent_wakes(state, now):
+    """Wakes the API accepted within the last hour. Rejected batches sent nothing and do not count."""
+    return [h for h in state.get("history", [])
+            if "rejected" not in h and h.get("at", 0) > now - RATE[1]]
 
 
 def _finish(state_path, state, pending, entry, wake_at):

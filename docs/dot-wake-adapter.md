@@ -36,22 +36,22 @@ One run = one round, then exit (no resident loop, at most one publish). A run ta
 | first run (no state file) | set cursor to current max seq, no wake (no backlog wake) | → max seq |
 | outside 06:30–21:30 JST | do nothing; the morning's first run sends one wake for the night | unchanged |
 | another run holds the lock | exit 0 (`locked`), nothing read or written | unchanged |
-| ≥6 wakes in the last hour (state history), no pending | do nothing; retried next run, then bundled | unchanged |
+| ≥6 accepted wakes in the last hour (state history), no pending | do nothing; retried next run, then bundled | unchanged |
 | no targets, no pending | nothing to send | → current max seq (non-targets never pile up) |
 | new targets | save `pending`, then publish | (see below) |
 | publish OK (incl. `duplicate`, or 409 "reused" = this range already sent) | record history (event_id, time, seq range; last 100), clear `pending` | → last target seq |
 | publish failed: network, 401/403, 429, 5xx | exit 1, logged to the journal; `pending` kept | unchanged (resent in 30 s, same body) |
-| publish refused for good: 400 / 413 (content) | exit 1 (`rejected`), history entry with `rejected: <error>`, clear `pending`; no wake for that batch | → last target seq (later targets are not blocked) |
+| publish refused for good: 400 / 413 (content), 409 `event_id unavailable` (the id is held by another publisher) | exit 1 (`rejected`), history entry with `rejected: <error>`, clear `pending`; no wake for that batch | → last target seq (later targets are not blocked) |
 | DB not readable (`sqlite3.Error`) | exit 1 (`db_unavailable`) | unchanged |
 | `DOT_WAKE_TOKEN` missing (state exists) | exit 2 | unchanged |
 
-A 400 for `caused_by` is not a refusal: the adapter resends once without it (above). Any other 400/413 means the same body can never pass, so resending it every 30 s would hold back every later target; skipping it loses one wake, which the journal line and the `rejected` history entry make visible. The size fit above is meant to make this path unreachable.
+A 400 for `caused_by` is not a refusal: the adapter resends once without it (above). Any other 400/413, and a 409 `event_id unavailable` (another seat already published `dot-wake-<a>-<b>`; the API tells only that the id is taken), means the same body can never pass, so resending it every 30 s would hold back every later target; skipping it loses one wake, which the journal line and the `rejected` history entry make visible. The size fit above is meant to make this path unreachable.
 
 **Targets that expire while waiting.** Only unexpired signals are targets (`expires_at > now`), so a signal whose TTL runs out while the adapter waits (night, rate limit, API down) is dropped without a wake. Decision-type TTLs are 1–3 days and the night wait is at most 9 h (21:30–06:30), so in normal operation they are still there in the morning; only a signal published with a short explicit `ttl_s` can be lost this way. A batch already saved as `pending` is resent as it is even if its targets expire meanwhile.
 
-Upper bound: 6 wake signals (→ 6 mails) per hour, 0 at night. The API's own per-seat limit (30/min) is never approached.
+Upper bound: 6 wake signals (→ 6 mails) in any rolling hour, 0 at night. The window counts each wake at the time the API accepted it (`at` = after the publish call returned, so a slow or retried call is not backdated), not when its `pending` batch was created; `rejected` entries sent nothing and are not counted. A new batch is admitted only when fewer than 6 accepted wakes lie in the hour before it, and no other batch can be sent while one is pending, so a pending batch that is resent later still keeps every rolling hour at ≤6. The API's own per-seat limit (30/min) is never approached.
 
-State file (`/var/lib/agent-dot-wake/state.json`, atomic tmp+rename; lock file `state.json.lock` next to it): `{cursor, last_wake_at, pending: null | {body, first_seq, last_seq, count, created_at}, history: [{event_id, at, first_seq, last_seq, count, duplicate | rejected}]}`.
+State file (`/var/lib/agent-dot-wake/state.json`, atomic tmp+rename; lock file `state.json.lock` next to it): `{cursor, last_wake_at, pending: null | {body, first_seq, last_seq, count, created_at}, history: [{event_id, at, first_seq, last_seq, count, duplicate | rejected}]}`; `at` and `last_wake_at` are the time the publish call returned.
 
 ## CLI
 
@@ -91,7 +91,7 @@ journalctl -u agent-dot-wake.service -n 20
 
 Steps 3–4 are optional: the first timer run creates the directory and initialises the cursor the same way. If an earlier build already ran with `/var/lib/agent-infrastructure/dot-wake-state.json`, stop the timer, `mv` that file to `/var/lib/agent-dot-wake/state.json` (owner agentinfra), then start the timer; otherwise the new path starts fresh (cursor = current max seq, no backlog wake).
 
-Unit write scope (`ProtectSystem=strict`): `/var/lib/agent-dot-wake` (state + lock) and `/var/lib/agent-infrastructure` for SQLite's `-wal`/`-shm` sidecars only. `infra.db` itself and `backup/` are `ReadOnlyPaths`. The whole DB directory cannot be read-only: the store opens one connection per transaction, so between requests the sidecars do not exist, and SQLite cannot open a WAL database `mode=ro` in a read-only directory without them ("unable to open database file"; measured 2026-12-14 with SQLite 3.45 — the same reader worked with the directory writable and `infra.db` read-only, with and without live sidecars, and a write to `infra.db` was refused).
+Unit write scope (`ProtectSystem=strict`): `/var/lib/agent-dot-wake` (state + lock), and the DB directory `/var/lib/agent-infrastructure` **except** `infra.db` and `backup/` (`ReadOnlyPaths`). The mount does not limit the DB directory to the sidecars: the unit can create, write and delete any other file there, including the existing `infra.db-wal`/`-shm` (corrupting the WAL would damage the DB). It is opened writable only so SQLite can create those sidecars; that the adapter touches nothing else rests on the code (`mode=ro` connection, no other file access in that directory), not on systemd. The whole DB directory cannot be read-only: the store opens one connection per transaction, so between requests the sidecars do not exist, and SQLite cannot open a WAL database `mode=ro` in a read-only directory without them ("unable to open database file"; measured 2026-12-14 with SQLite 3.45 — the same reader worked with the directory writable and `infra.db` read-only, with and without live sidecars, and a write to `infra.db` was refused).
 
 ## Rollback
 
@@ -106,5 +106,5 @@ The state file can stay; on re-enable, run `--init-cursor` first if the pause wa
 
 - No external credential on the VPS: no mail, no GitHub. The only secret is `DOT_WAKE_TOKEN` (env file 0600, never in the repo, logs or state).
 - The token has scope `signal` only: it can publish as `dot-wake-adapter`, cannot read signals, jobs or status, cannot act as another seat.
-- DB access is read-only (`mode=ro`, and `infra.db` mounted read-only); the unit can write only its own `/var/lib/agent-dot-wake` and the WAL sidecars in `/var/lib/agent-infrastructure`, and reach only localhost.
+- DB access is read-only by the code (`mode=ro`) and `infra.db` and `backup/` are mounted read-only. The unit can write its own `/var/lib/agent-dot-wake` and, at the systemd level, the rest of `/var/lib/agent-infrastructure` (needed for SQLite's sidecars; see Deploy), and reach only localhost.
 - The published signal carries only event ids, seqs and refs already in the DB (and goes through the API's tripwire).

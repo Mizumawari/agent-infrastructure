@@ -20,10 +20,12 @@ MemoryMax=64M
 CPUQuota=10%
 NoNewPrivileges=true
 ProtectSystem=strict
-# Writable: StateDirectory= above, and the DB directory only because SQLite must create the WAL
-# sidecars (-wal/-shm) there. The store opens a connection per transaction, so between requests the
-# sidecars do not exist, and a mode=ro reader on a read-only directory fails with "unable to open
-# database file" (measured 2026-12-14, SQLite 3.45). The DB file itself and the backups are read-only.
+# Writable: StateDirectory= above, and the DB directory except infra.db and backup/. It is opened
+# only because SQLite must create the WAL sidecars (-wal/-shm) there: the store opens a connection per
+# transaction, so between requests the sidecars do not exist, and a mode=ro reader on a read-only
+# directory fails with "unable to open database file" (measured 2026-12-14, SQLite 3.45). systemd does
+# not narrow this to the sidecars: any other file in the directory, existing -wal/-shm included, is
+# writable by this unit. Only the code (mode=ro, no other file access there) keeps it from writing.
 ReadWritePaths=/var/lib/agent-infrastructure
 ReadOnlyPaths=/var/lib/agent-infrastructure/infra.db -/var/lib/agent-infrastructure/backup
 ProtectHome=true

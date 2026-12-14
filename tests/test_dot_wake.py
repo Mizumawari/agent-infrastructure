@@ -126,7 +126,7 @@ class DotWakeTests(unittest.TestCase):
         self.assertLessEqual(len(b["requested_action"]), 140)
         st = self.state_data()
         self.assertEqual(st["cursor"], last)
-        self.assertEqual(st["last_wake_at"], DAY)
+        self.assertAlmostEqual(st["last_wake_at"], DAY, delta=1)  # time the publish returned
         self.assertEqual(st["history"][0]["first_seq"], first)
         self.assertEqual(st["history"][0]["last_seq"], last)
         self.assertIsNone(st["pending"])
@@ -294,6 +294,80 @@ class DotWakeTests(unittest.TestCase):
             self.assertIsNotNone(self.state_data()["pending"])
             self.assertEqual(dw.run(self.db, self.state, Recorder(), now=at + 30)[1]["action"], "woke")
 
+    def test_event_id_held_by_another_publisher_is_rejected_and_skipped(self):
+        """Codex High (re-review): 409 event_id unavailable must not be resent forever."""
+        self.init()
+        self.add("e1")
+        taken = Recorder(fail=True, status=409)
+        code, rep = dw.run(self.db, self.state, taken, now=DAY)
+        self.assertEqual((code, rep["action"], rep["cursor"]), (1, "rejected", 1))
+        st = self.state_data()
+        self.assertIsNone(st["pending"])
+        self.assertEqual(st["cursor"], 1)
+        self.assertIn("409", st["history"][-1]["rejected"])
+        self.add("e2")
+        pub = Recorder()
+        code, rep = dw.run(self.db, self.state, pub, now=DAY + 30)
+        self.assertEqual((code, rep["action"], rep["event_id"]), (0, "woke", "dot-wake-2-2"))
+        self.assertEqual(len(taken.bodies), 1)
+
+    def test_rate_window_uses_time_the_publish_returned(self):
+        """Codex Medium (re-review): a slow publish must not be backdated to the round start."""
+        self.init()
+        clock = [0.0]
+
+        def slow(body):  # each publish takes 100 s
+            clock[0] += 100
+            return {"event_id": body["event_id"], "duplicate": False}
+
+        with patch.object(dw.time, "monotonic", lambda: clock[0]):
+            for i in range(6):
+                self.add(f"e{i}")
+                self.assertEqual(dw.run(self.db, self.state, slow, now=DAY + i * 200)[1]["action"], "woke")
+            st = self.state_data()
+            self.assertEqual([h["at"] for h in st["history"]], [DAY + i * 200 + 100 for i in range(6)])
+            self.assertEqual(st["last_wake_at"], DAY + 5 * 200 + 100)
+            self.add("e6")
+            # 3650 s after the first round started but only 3550 s after the first wake landed.
+            self.assertEqual(dw.run(self.db, self.state, slow, now=DAY + 3650)[1]["action"], "rate_limited")
+            self.assertEqual(dw.run(self.db, self.state, slow, now=DAY + 3701)[1]["action"], "woke")
+
+    def test_pending_resent_later_is_recorded_at_send_time_and_hour_stays_at_six(self):
+        """History time is the successful publish, not pending creation; every rolling hour <= 6 wakes."""
+        self.init()
+        sent = []
+        for i in range(5):
+            self.add(f"a{i}")
+            dw.run(self.db, self.state, Recorder(), now=DAY + i * 60)
+        # 6th batch admitted at DAY+300 (5 in the window), but the API is down for 50 minutes.
+        self.add("b")
+        self.assertEqual(dw.run(self.db, self.state, Recorder(fail=True), now=DAY + 300)[1]["action"],
+                         "publish_failed")
+        self.assertEqual(self.state_data()["pending"]["created_at"], DAY + 300)
+        self.assertEqual(dw.run(self.db, self.state, Recorder(), now=DAY + 3300)[1]["action"], "woke")
+        st = self.state_data()
+        self.assertAlmostEqual(st["history"][-1]["at"], DAY + 3300, delta=1)
+        # More targets keep arriving; run every 30 s for two hours and check every rolling hour.
+        for k in range(240):
+            t = DAY + 3330 + k * 30
+            self.add(f"c{k}")
+            dw.run(self.db, self.state, Recorder(), now=t)
+        times = [h["at"] for h in self.state_data()["history"] if "rejected" not in h]
+        for t in times:
+            self.assertLessEqual(sum(1 for u in times if t - dw.RATE[1] < u <= t), 6)
+        # A wake is admitted again as soon as the oldest of the six leaves the window.
+        self.assertGreaterEqual(times[6] - times[0], dw.RATE[1])
+        self.assertLess(times[6] - times[0], dw.RATE[1] + 31)  # next 30 s run at the latest
+
+    def test_rejected_batches_do_not_use_the_hourly_budget(self):
+        self.init()
+        for i in range(6):
+            self.add(f"r{i}")
+            self.assertEqual(dw.run(self.db, self.state, Recorder(fail=True, status=400), now=DAY + i * 30)[1]["action"],
+                             "rejected")
+        self.add("ok")
+        self.assertEqual(dw.run(self.db, self.state, Recorder(), now=DAY + 200)[1]["action"], "woke")
+
     def test_concurrent_run_exits_quietly(self):
         self.init()
         self.add("e1")
@@ -423,6 +497,23 @@ class DotWakeEndToEnd(unittest.TestCase):
         self.assertEqual((code, rep["action"], rep["count"]), (0, "woke", 20))
         wake = [x for x in self.muse.signals(after=0)["signals"] if x["event_id"].startswith("dot-wake-")]
         self.assertEqual([w["ref"] for w in wake], ["dot-wake"])
+
+    def test_wake_id_taken_by_another_seat_is_skipped_against_the_real_api(self):
+        dw.run(str(self.dbpath), self.state, now=DAY, init_cursor=True)
+        self.muse.publish("evt-a", "review.requested", "r", to="ext:dot", requested_action="review")
+        # Another seat already holds the id the adapter will choose for targets seq 1 and 3.
+        self.muse.publish("dot-wake-1-3", "job.done", "r", to="muse")
+        self.muse.publish("evt-b", "review.requested", "r", to="ext:dot", requested_action="review")
+        pub = dw.api_publisher(self.url, self.token)
+        code, rep = dw.run(str(self.dbpath), self.state, pub, now=DAY)
+        self.assertEqual((code, rep["action"]), (1, "rejected"))
+        self.assertIn("unavailable", rep["error"])
+        # seq 1..3 consumed (evt-a, the foreign signal, evt-b): later targets are not blocked.
+        st = json.loads(Path(self.state).read_text())
+        self.assertEqual((st["cursor"], st["pending"]), (3, None))
+        self.muse.publish("evt-c", "review.requested", "r", to="ext:dot", requested_action="review")
+        code, rep = dw.run(str(self.dbpath), self.state, pub, now=DAY + 30)
+        self.assertEqual((code, rep["action"], rep["event_id"]), (0, "woke", "dot-wake-4-4"))
 
     def test_api_refusal_status_is_carried(self):
         pub = dw.api_publisher(self.url, self.token)
