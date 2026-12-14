@@ -11,8 +11,10 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from agentinfra.gateway import MAX_BYTES, Gateway, access_claims, authenticate, main, read_export
-from agentinfra.store import Store
+from agentinfra.gateway import (MAX_BYTES, Gateway, access_claims, authenticate, load_clients, main, read_export,
+                                signal_query)
+from agentinfra.server import Server
+from agentinfra.store import Principal, Store
 from tools.export_status import build
 from tools.publish_export import publish, tripwire
 
@@ -216,6 +218,192 @@ class HTTP(unittest.TestCase):
         resp = conn.getresponse()
         self.assertEqual(resp.status, 405)
         self.assertEqual(resp.getheader("Connection"), "close")
+
+
+PROXY = "p" * 40
+
+
+class SignalsHTTP(unittest.TestCase):
+    """External signal API: Gateway (authenticates, limits) -> internal API (proxy scope only)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.store = Store(root / "db")
+        self.admin = "a" * 40
+        self.internal = Server(("127.0.0.1", 0), self.store, self.admin, access_log=False)
+        self.iurl = f"http://127.0.0.1:{self.internal.server_address[1]}"
+        self.start(self.internal)
+        self.proxy = self.store.create_token("gw", ["proxy"])
+        self.plain = self.store.create_token("muse", ["signal", "subscribe"])
+        self.tokens = {n: n[0] * 40 for n in ("dot", "reader", "writer", "none")}
+        perms = {"dot": {"publish": True, "subscribe": True}, "reader": {"subscribe": True},
+                 "writer": {"publish": True}, "none": {}}
+        clients = {n: {"sha256": hashlib.sha256(t.encode()).hexdigest(), "exports": [], "signals": perms[n]}
+                   for n, t in self.tokens.items()}
+        self.gw = Gateway(("127.0.0.1", 0), root, clients, rpm=100, internal_url=self.iurl,
+                          proxy_token=self.proxy, signal_rpm=5)
+        self.start(self.gw)
+        self.base = f"http://127.0.0.1:{self.gw.server_address[1]}"
+
+    def start(self, server):
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+    def call(self, base, path, token, body=None, headers=None, method=None):
+        h = dict(headers or {})
+        if token:
+            h["Authorization"] = "Bearer " + token
+        data = json.dumps(body).encode() if isinstance(body, (dict, list)) else body
+        req = urllib.request.Request(base + path, data=data, headers=h, method=method or ("POST" if data else "GET"))
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.load(r)
+        except urllib.error.HTTPError as e:
+            return e.code, json.load(e)
+
+    def ext(self, who, path="/v1/signals", body=None):
+        return self.call(self.base, path, self.tokens.get(who, who), body)
+
+    @staticmethod
+    def sig(event_id, **kw):
+        return dict({"event_id": event_id, "type": "note.posted", "ref": "repo#1", "to": "muse"}, **kw)
+
+    def test_external_auth_rejected(self):
+        self.assertEqual(self.ext(None, body=self.sig("a1"))[0], 401)
+        self.assertEqual(self.ext("z" * 40, body=self.sig("a1"))[0], 401)
+        self.assertEqual(self.ext(None)[0], 401)
+        self.assertEqual(self.ext(self.proxy)[0], 401)  # the internal token is not a client credential
+        self.assertEqual(self.store.status()["signals"]["published"], 0)
+
+    def test_external_new_fields_and_all(self):
+        ok = self.sig("x1", to=["muse", "codex"], requested_action="review", context_ref="repo#1",
+                      deadline="2026-12-15T09:00:00+09:00")
+        self.assertEqual(self.ext("dot", body=ok)[0], 200)
+        row = self.store.signals({"after": "0"})["signals"][0]
+        self.assertEqual((row["to"], row["requested_action"], row["from"]), (["codex", "muse"], "review", "ext:dot"))
+        self.assertEqual(self.ext("dot", body=self.sig("x2", to="all"))[0], 400)  # note.posted is not an "all" type
+        self.assertEqual(self.ext("dot", body=self.sig("x3", type="review.requested", to="muse"))[0], 400)
+        self.assertEqual(self.ext("dot", body=self.sig("x4", deadline="soon"))[0], 400)
+        self.assertEqual(self.ext("dot", body=self.sig("x5", requested_action="a" * 1100))[0], 413)  # gateway cap first
+
+    def test_permissions(self):
+        for who in ("none", "reader"):
+            self.assertEqual(self.ext(who, body=self.sig("p1"))[0], 403)
+        for who in ("none", "writer"):
+            self.assertEqual(self.ext(who)[0], 403)
+        self.assertEqual(self.ext("writer", body=self.sig("p2"))[0], 200)
+        self.assertEqual(self.ext("reader")[0], 200)
+        self.assertEqual(self.store.status()["signals"]["published"], 1)
+
+    def test_roundtrip_and_identity(self):
+        code, out = self.ext("dot", body=self.sig("r1", to="muse", summary="hi"))
+        self.assertEqual((code, out["duplicate"]), (200, False))
+        self.assertTrue(self.ext("dot", body=self.sig("r1", to="muse", summary="hi"))[1]["duplicate"])
+        self.assertEqual(self.ext("dot", body=self.sig("r1", to="muse", summary="other"))[0], 409)
+        row = self.store.signals({"after": "0"})["signals"][0]
+        self.assertEqual((row["from"], row["to"]), ("ext:dot", "muse"))  # identity is ext:<authenticated client>
+        self.store.publish({"event_id": "r2", "type": "note.posted", "ref": "x", "to": "ext:dot"},
+                           Principal("muse", frozenset({"signal"}), None))
+        self.store.publish({"event_id": "r3", "type": "note.posted", "ref": "x", "to": "other"},
+                           Principal("muse", frozenset({"signal"}), None))
+        got = self.ext("dot", "/v1/signals?after=0")[1]
+        self.assertEqual([x["event_id"] for x in got["signals"]], ["r2"])
+        # unknown/internal-only parameters are refused; a consumer cursor cannot be chosen
+        self.assertEqual(self.ext("dot", "/v1/signals?consumer=muse")[0], 400)
+        self.assertEqual(self.ext("dot", "/v1/signals?after=x")[0], 400)
+
+    def test_long_poll_wakes(self):
+        def later():
+            time.sleep(0.5)
+            self.store.publish({"event_id": "w1", "type": "note.posted", "ref": "x", "to": "ext:dot"},
+                               Principal("muse", frozenset({"signal"}), None))
+        threading.Thread(target=later, daemon=True).start()
+        t0 = time.monotonic()
+        code, out = self.ext("dot", "/v1/signals?after=0&wait=5")
+        self.assertEqual((code, [x["event_id"] for x in out["signals"]]), (200, ["w1"]))
+        self.assertLess(time.monotonic() - t0, 4)
+
+    def test_wait_and_limit_clamped(self):
+        self.assertEqual(signal_query({"wait": "999", "limit": "5000", "after": "7", "topic": "t"}),
+                         {"wait": 10, "limit": 100, "after": 7, "topic": "t"})
+        for bad in ({"wait": "-1"}, {"wait": "1.5"}, {"consumer": "x"}, {"topic": "a b"}):
+            with self.assertRaises(ValueError):
+                signal_query(bad)
+
+    def test_delegation_cannot_be_forged(self):
+        sigs = {"event_id": "d1", "type": "note.posted", "ref": "x", "to": "muse"}
+        act = {"X-Infra-Act-As": "ext:muse", "X-Infra-Act-Scopes": "signal,subscribe"}
+        # an ordinary or admin token cannot borrow another seat
+        self.assertEqual(self.call(self.iurl, "/v1/signals", self.plain, sigs, act)[0], 403)
+        self.assertEqual(self.call(self.iurl, "/v1/signals", self.admin, sigs, act)[0], 403)
+        # the proxy token alone grants nothing, and reaches nothing but /v1/signals
+        self.assertEqual(self.call(self.iurl, "/v1/signals", self.proxy, sigs)[0], 403)
+        self.assertEqual(self.call(self.iurl, "/v1/status", self.proxy, headers=act)[0], 403)
+        self.assertEqual(self.call(self.iurl, "/v1/signals", self.proxy, sigs, {**act, "X-Infra-Act-Scopes": "admin"})[0], 400)
+        self.assertEqual(self.call(self.iurl, "/v1/signals", self.proxy, sigs, {**act, "X-Infra-Act-As": "admin"})[0], 403)
+        # a delegated seat still cannot publish as another seat (from spoof stays 403)
+        dot = {"X-Infra-Act-As": "ext:dot", "X-Infra-Act-Scopes": "signal"}
+        self.assertEqual(self.call(self.iurl, "/v1/signals", self.proxy, dict(sigs, **{"from": "ext:muse"}), dot)[0], 403)
+        self.assertEqual(self.store.status()["signals"]["blocked"]["forbidden:from"], 1)
+        self.assertEqual(self.call(self.iurl, "/v1/signals", self.proxy, sigs, dot)[0], 200)
+        # same through the gateway: a client cannot name another seat
+        self.assertEqual(self.ext("dot", body=self.sig("d2", **{"from": "muse"}))[0], 403)
+        self.assertEqual(self.ext("dot", body=self.sig("d3", **{"from": "ext:dot:w1"}))[0], 200)
+        # delegation is not part of the token type: proxy scope cannot be combined
+        with self.assertRaises(ValueError):
+            self.store.create_token("bad", ["proxy", "read"])
+
+    def test_external_namespace_cannot_touch_internal_seats(self):
+        mus = Principal("muse", frozenset({"signal"}), None)
+        self.store.publish({"event_id": "n1", "type": "note.posted", "ref": "x", "to": "dot"}, mus)  # internal seat "dot"
+        self.store.publish({"event_id": "n2", "type": "note.posted", "ref": "x", "to": "ext:dot"}, mus)
+        got = self.ext("dot", "/v1/signals?after=0")[1]
+        self.assertEqual([x["event_id"] for x in got["signals"]], ["n2"])  # never n1
+        # the proxy cannot act as a bare/internal seat name, only ext:<client>
+        sigs = {"event_id": "n3", "type": "note.posted", "ref": "x", "to": "muse"}
+        for seat in ("dot", "muse", "ext", "ext:", "ext:Dot", "ext:dot:sub", "topic:x"):
+            self.assertEqual(self.call(self.iurl, "/v1/signals", self.proxy, sigs,
+                                       {"X-Infra-Act-As": seat, "X-Infra-Act-Scopes": "signal"})[0], 403, seat)
+        # and no internal token can occupy the namespace
+        for name in ("ext", "ext:dot", "ext:x"):
+            with self.assertRaises(ValueError):
+                self.store.create_token(name, ["signal"])
+
+    def test_signals_are_post_only(self):
+        for m in ("PUT", "PATCH", "DELETE"):
+            self.assertEqual(self.call(self.base, "/v1/signals", self.tokens["dot"], self.sig("m1"), method=m)[0], 405, m)
+        self.assertEqual(self.store.status()["signals"]["published"], 0)
+
+    def test_limits_and_internal_rules_pass_through(self):
+        self.assertEqual(self.ext("dot", body=self.sig("l1", ref="y" * 900))[0], 200)
+        self.assertEqual(self.ext("dot", body=self.sig("l2", summary="x" * 270, ref="y" * 800))[0], 413)  # > 1 KiB
+        self.assertEqual(self.ext("dot", body=b"{" + b" " * 2000 + b"}")[0], 413)
+        self.assertEqual(self.ext("dot", body=b"[1]")[0], 400)
+        self.assertEqual(self.ext("dot", body=self.sig("l3", type="hello.world"))[0], 400)
+        self.assertEqual(self.ext("dot", body=self.sig("l4", summary="password=hunter2hunter2"))[0], 400)
+        self.assertEqual(self.ext("dot", body=self.sig("l5", caused_by="ghost"))[0], 400)
+        self.assertEqual(self.ext("dot", body=self.sig("l6"))[0], 429)  # 5 publishes/min externally; oversize bodies do not count
+        self.assertEqual(self.ext("reader")[0], 200)  # subscribe is a separate budget
+
+    def test_internal_down(self):
+        self.internal.shutdown()
+        self.internal.server_close()
+        self.assertEqual(self.ext("dot", "/v1/signals?after=0")[0], 503)
+        self.assertEqual(self.ext("dot", body=self.sig("x1"))[0], 503)
+
+    def test_client_config_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "c.json"
+            base = {"sha256": "0" * 64, "exports": []}
+            for bad in ({"publish": "yes"}, {"post": True}, [True]):
+                f.write_text(json.dumps({"dot": dict(base, signals=bad)}))
+                with self.assertRaises(ValueError):
+                    load_clients(f)
+            f.write_text(json.dumps({"dot": dict(base, signals={"publish": True, "subscribe": False})}))
+            self.assertTrue(load_clients(f))
 
 
 if __name__ == "__main__":

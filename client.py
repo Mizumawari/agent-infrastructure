@@ -5,7 +5,7 @@ import random
 import socket
 import time
 
-from agentinfra.client import APIError, Client, host_metrics, probe_file, probe_url
+from agentinfra.client import APIError, Client, consume_signals, host_metrics, probe_file, probe_url
 
 
 def out(data):
@@ -113,6 +113,25 @@ def main():
     ev.add_argument("--follow", action="store_true")
     ev.add_argument("--poll", type=float, default=5)
 
+    sg = sub.add_parser("signal", help="publish a signal (reference + hash only)")
+    sg.add_argument("--event-id", required=True)
+    sg.add_argument("--type", required=True)
+    sg.add_argument("--ref", required=True)
+    sg.add_argument("--to", action="append",
+                    help="seat, topic:x or all; repeat for several seats (all must stand alone)")
+    sg.add_argument("--requested-action", help="one line: what the reader should do (required for some types)")
+    sg.add_argument("--context-ref", help="reference to the context (no content)")
+    sg.add_argument("--deadline", help="ISO 8601 with timezone, e.g. 2026-12-15T09:00:00+09:00")
+    sg.add_argument("--sha256")
+    sg.add_argument("--summary")
+    sg.add_argument("--caused-by")
+    sg.add_argument("--ttl", type=int, help="seconds")
+
+    sw = sub.add_parser("signals", help="long-poll signals once; prints new ones and exits (empty = no output)")
+    sw.add_argument("--cursor-file", required=True, help="persists the cursor and handled event_ids")
+    sw.add_argument("--wait", type=int, default=25)
+    sw.add_argument("--topic")
+
     a = p.parse_args()
     c = Client()
     try:
@@ -136,6 +155,12 @@ def main():
             out(c.jobs(a.status, a.kind, a.limit))
         elif a.action == "events":
             events(c, a)
+        elif a.action == "signal":
+            to = a.to[0] if a.to and len(a.to) == 1 else a.to
+            out(c.publish(a.event_id, a.type, a.ref, to, a.sha256, a.summary, a.caused_by, a.ttl,
+                          requested_action=a.requested_action, context_ref=a.context_ref, deadline=a.deadline))
+        elif a.action == "signals":
+            consume_signals(c, out, a.cursor_file, a.wait, a.topic)
     except APIError as e:
         raise SystemExit(str(e))
 

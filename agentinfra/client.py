@@ -32,13 +32,13 @@ class Client:
         self.timeout = timeout
         self._opener = urllib.request.build_opener(_NoRedirect())
 
-    def call(self, path, body=None, query=None):
+    def call(self, path, body=None, query=None, timeout=None):
         url = self.url + path + ("?" + urlencode(query) if query else "")
         req = urllib.request.Request(
             url, data=None if body is None else json.dumps(body).encode(),
             headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
         try:
-            with self._opener.open(req, timeout=self.timeout) as response:
+            with self._opener.open(req, timeout=timeout or self.timeout) as response:
                 return json.load(response)
         except urllib.error.HTTPError as e:
             try:
@@ -92,6 +92,101 @@ class Client:
 
     def events(self, after=0, limit=100):
         return self.call("/v1/events", query={"after": after, "limit": limit})
+
+    # signals
+    def publish(self, event_id, type, ref, to=None, sha256=None, summary=None, caused_by=None, ttl_s=None, from_=None,
+                requested_action=None, context_ref=None, deadline=None):
+        """`to`: a seat, a list of seats/`topic:x`, "all" (decision types only), or None (= "all", same limits)."""
+        body = {"event_id": event_id, "type": type, "ref": ref}
+        body.update({k: v for k, v in {"to": to, "sha256": sha256, "summary": summary, "caused_by": caused_by,
+                                       "ttl_s": ttl_s, "from": from_, "requested_action": requested_action,
+                                       "context_ref": context_ref, "deadline": deadline}.items() if v is not None})
+        return self.call("/v1/signals", body)
+
+    def signals(self, after=None, wait=0, limit=100, topic=None, consumer=None):
+        """One long-poll round. Without `after`, the server-side cursor is used."""
+        q = {"wait": wait, "limit": limit}
+        q.update({k: v for k, v in {"after": after, "topic": topic, "consumer": consumer}.items() if v is not None})
+        # The socket must outlive the server-side wait, or every idle long poll would time out locally.
+        return self.call("/v1/signals", query=q, timeout=max(self.timeout, wait + 10))
+
+    def ack(self, seq, consumer=None):
+        body = {"seq": seq}
+        if consumer:
+            body["consumer"] = consumer
+        return self.call("/v1/signals/ack", body)
+
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+
+
+def _try_lock(fh):
+    """Non-blocking exclusive lock on an open file; False if another process holds it."""
+    try:
+        if fcntl:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        return True
+    except OSError:
+        return False
+
+
+def consume_signals(client, handle, cursor_file, wait=25, topic=None, seen_limit=1000):
+    """Run one subscription round and exit; call it from cron or a loop.
+
+    Delivery is at least once: the cursor file is advanced after each signal
+    is handled (a crash re-runs at most the one in flight), and `handle(signal)`
+    is skipped for event_ids already handled (kept in the same file). No new signals within
+    `wait` seconds returns 0 without side effects, so an idle run costs
+    nothing. Returns the number of signals newly handled.
+
+    Runs sharing one cursor file are mutually exclusive (an OS lock on
+    `<cursor_file>.lock`, released automatically if the process dies). A run that
+    finds the lock held returns 0 at once instead of waiting: the running one
+    handles the signals, and the next cron tick picks up anything left. Waiting
+    would only stack up cron processes behind a long `handle`.
+    """
+    with open(cursor_file + ".lock", "a+") as lock:
+        if not _try_lock(lock):
+            return 0
+        return _consume_locked(client, handle, cursor_file, wait, topic, seen_limit)
+
+
+def _consume_locked(client, handle, cursor_file, wait, topic, seen_limit):
+    state = {"after": 0, "seen": []}
+    try:
+        with open(cursor_file) as f:
+            state.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+
+    def save():
+        tmp = "%s.%d.tmp" % (cursor_file, os.getpid())
+        with open(tmp, "w") as f:
+            json.dump(state, f)
+        os.replace(tmp, cursor_file)
+
+    result = client.signals(after=state["after"], wait=wait, topic=topic)
+    handled = 0
+    for sig in result["signals"]:
+        # Persist after every signal: if `handle` fails on a later one, the earlier
+        # ones are not handled again on the next run.
+        if sig["event_id"] not in state["seen"]:
+            handle(sig)
+            state["seen"] = (state["seen"] + [sig["event_id"]])[-seen_limit:]
+            handled += 1
+        state["after"] = max(state["after"], sig["seq"])
+        save()
+    if result["next_after"] > state["after"]:
+        state["after"] = result["next_after"]
+        save()
+    return handled
 
 
 # ---- worker -----------------------------------------------------------------

@@ -12,7 +12,10 @@ import sqlite3
 import time
 from collections import namedtuple
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
+
+from . import signals as sg
 
 SCHEMA_VERSION = 3
 DESIRED_STATES = ("active", "paused", "retired")
@@ -20,7 +23,8 @@ MAX_SERVICES = 10_000
 MAX_JOBS = 100_000
 TERMINAL = ("done", "failed", "cancelled")
 JOB_STATES = ("queued", "leased") + TERMINAL
-SCOPES = ("read", "heartbeat", "submit", "work", "admin")
+SCOPES = ("read", "heartbeat", "submit", "work", "signal", "subscribe", "proxy", "admin")
+DELEGABLE = frozenset({"signal", "subscribe"})  # the only scopes a proxy token may lend to a seat
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS services(
@@ -43,6 +47,23 @@ CREATE INDEX IF NOT EXISTS events_at ON events(at);
 CREATE TABLE IF NOT EXISTS desired(
  id TEXT PRIMARY KEY, host TEXT, kind TEXT, max_silence INTEGER NOT NULL,
  state TEXT NOT NULL, note TEXT, since REAL NOT NULL, updated REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS signals(
+ seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, content TEXT NOT NULL,
+ type TEXT NOT NULL, sender TEXT NOT NULL, recipient TEXT, publisher TEXT NOT NULL,
+ ref TEXT NOT NULL, sha256 TEXT, summary TEXT, caused_by TEXT, depth INTEGER NOT NULL,
+ created_at REAL NOT NULL, expires_at REAL NOT NULL,
+ requested_action TEXT, context_ref TEXT, deadline TEXT);
+CREATE INDEX IF NOT EXISTS signals_pub ON signals(publisher,created_at);
+CREATE TABLE IF NOT EXISTS signal_ids(
+ event_id TEXT PRIMARY KEY, content TEXT NOT NULL, seq INTEGER NOT NULL, publisher TEXT NOT NULL,
+ expires_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS signal_targets(
+ seq INTEGER NOT NULL, target TEXT NOT NULL, PRIMARY KEY(seq,target));
+CREATE TABLE IF NOT EXISTS signal_blocked(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, seat TEXT NOT NULL,
+ reason TEXT NOT NULL, event_id TEXT);
+CREATE TABLE IF NOT EXISTS signal_cursors(
+ consumer TEXT PRIMARY KEY, seq INTEGER NOT NULL, updated REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS tokens(
  name TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
  kinds TEXT, created REAL NOT NULL, revoked REAL);
@@ -55,6 +76,13 @@ class Conflict(Exception):
 
 class Forbidden(Exception):
     pass
+
+
+class Rejected(Exception):
+    """A request refused with a specific status (400/413/429); see Store.publish."""
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
 
 
 Principal = namedtuple("Principal", "name scopes kinds")
@@ -100,6 +128,25 @@ def require_owner(p, name):
         raise Forbidden("identity not owned by token")
 
 
+def delegate(p, seat, scopes):
+    """Principal for a seat acting through a proxy token (the external gateway).
+
+    Only a token holding exactly the `proxy` scope may do this, and it may lend
+    nothing but signal/subscribe to an external seat `ext:<client>`. Internal
+    seat names live outside that namespace (create_token reserves it), so a
+    gateway client can never read or speak as an internal seat. Admin and
+    ordinary tokens cannot delegate.
+    """
+    if "admin" in p.scopes or p.scopes != frozenset({"proxy"}):
+        raise Forbidden("delegation not allowed for token")
+    if not isinstance(seat, str) or not re.fullmatch(sg.EXTERNAL + r":[a-z][a-z0-9-]{0,63}", seat):
+        raise Forbidden("seat not delegable")
+    wanted = {x for x in scopes.split(",") if x} if isinstance(scopes, str) else set()
+    if not wanted <= DELEGABLE:
+        raise ValueError("scope not delegable")
+    return Principal(seat, frozenset(wanted), None)
+
+
 def require_kind(p, kind):
     if p.kinds is not None and "admin" not in p.scopes and kind not in p.kinds:
         raise Forbidden("job kind not allowed for token")
@@ -122,6 +169,8 @@ def desired_condition(row, now):
 class Store:
     def __init__(self, path):
         self.path = str(path)
+        self.signal_max_depth = sg.MAX_DEPTH
+        self.signal_rate = sg.RATE_LIMIT
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._migrate()
 
@@ -143,6 +192,12 @@ class Store:
             cols = {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}
             if "submitter" not in cols:
                 db.execute("ALTER TABLE jobs ADD COLUMN submitter TEXT")
+            cols = {r["name"] for r in db.execute("PRAGMA table_info(signals)")}
+            for col in ("requested_action", "context_ref", "deadline"):
+                if col not in cols:
+                    db.execute(f"ALTER TABLE signals ADD COLUMN {col} TEXT")
+            db.execute("""INSERT OR IGNORE INTO signal_ids(event_id,content,seq,publisher,expires_at)
+                SELECT event_id,content,seq,publisher,expires_at FROM signals""")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_expiry ON jobs(status,expires)")
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.execute("COMMIT")
@@ -411,7 +466,8 @@ class Store:
                     "service_count": total,
                     "stale_count": stale,
                     "jobs": counts, "leases_overdue": overdue,
-                    "last_event_seq": db.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]}
+                    "last_event_seq": db.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0],
+                    "signals": self.signal_stats(db, now)}
 
     def job(self, key, p=ADMIN):
         require(p, "read")
@@ -454,6 +510,218 @@ class Store:
                    "dedup_key": r["dedup"], "data": json.loads(r["data"])} for r in rows]
         return {"events": events, "next_after": events[-1]["seq"] if events else after}
 
+    # -- signals --
+    @staticmethod
+    def _signal_row(r):
+        return {"schema": sg.SCHEMA, "seq": r["seq"], "event_id": r["event_id"], "type": r["type"], "from": r["sender"],
+                "to": None if r["recipient"] is None else (r["recipient"].split(",") if "," in r["recipient"] else r["recipient"]),
+                "ref": r["ref"], "sha256": r["sha256"], "summary": r["summary"],
+                "requested_action": r["requested_action"], "context_ref": r["context_ref"], "deadline": r["deadline"],
+                "caused_by": r["caused_by"], "created_at": r["created_at"], "expires_at": r["expires_at"]}
+
+    @staticmethod
+    def _targets(value):
+        """Canonical recipients: None (omitted = "all"), or a sorted list of 1..MAX_TARGETS names.
+
+        Accepts a string or a list; "all" must stand alone.
+        """
+        if value is None:
+            return None
+        items = [value] if isinstance(value, str) else value
+        if not isinstance(items, list) or not 1 <= len(items) <= sg.MAX_TARGETS:
+            raise ValueError("invalid to")
+        names = sorted({ident(x) for x in items})
+        if "all" in names and len(names) > 1:
+            raise ValueError("'all' cannot be combined with other recipients")
+        return names
+
+    @staticmethod
+    def _deadline(value):
+        if value is None:
+            return None
+        if not isinstance(value, str) or len(value) > sg.MAX_DEADLINE:
+            raise ValueError("invalid deadline")
+        try:
+            when = datetime.fromisoformat(value)
+        except ValueError:
+            raise ValueError("invalid deadline") from None
+        if when.tzinfo is None:
+            raise ValueError("deadline needs a timezone")
+        return value
+
+    def publish(self, b, p=ADMIN):
+        require(p, "signal")
+        b = obj(b)
+        now = time.time()
+        sender = p.name if b.get("from") is None else ident(b["from"])
+        try:
+            require_owner(p, sender)
+        except Forbidden:
+            self._block(p.name, "forbidden:from", b.get("event_id"), now)
+            raise
+        if not set(b) <= sg.FIELDS:
+            raise ValueError("unknown field")
+        event_id = ident(b["event_id"])
+        if len(json.dumps(b, allow_nan=False)) > sg.MAX_SIGNAL_BYTES:
+            self._block(p.name, "too_large", event_id, now)
+            raise Rejected(413, "signal too large")
+        kind = b["type"]
+        spec = sg.TYPES.get(kind) if isinstance(kind, str) else None
+        if spec is None:
+            self._block(p.name, "type_not_allowed", event_id, now)
+            raise Rejected(400, "type not allowed")
+        to = self._targets(b.get("to"))
+        everyone = to is None or to == ["all"]  # an omitted `to` is "all" and gets the same limits
+        if everyone and kind not in sg.ALL_TYPES:
+            self._block(p.name, "all_type_not_allowed", event_id, now)
+            raise Rejected(400, "type not allowed for 'all'")
+        target = ref(b["ref"])
+        digest = b.get("sha256")
+        if digest is not None and (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
+            raise ValueError("invalid sha256")
+        if digest is None and spec["hash"]:
+            raise ValueError("sha256 required for this type")
+        summary = b.get("summary")
+        if summary is not None and (not isinstance(summary, str) or len(summary) > sg.MAX_SUMMARY):
+            raise ValueError("invalid summary")
+        action = b.get("requested_action")
+        if action is not None and (not isinstance(action, str) or not action.strip() or len(action) > sg.MAX_ACTION
+                                   or any(c in action for c in "\r\n")):
+            raise ValueError("invalid requested_action")
+        if action is None and kind in sg.ACTION_REQUIRED:
+            raise ValueError("requested_action required for this type")
+        context = b.get("context_ref")
+        if context is not None and (not isinstance(context, str) or not 1 <= len(context) <= sg.MAX_CONTEXT_REF):
+            raise ValueError("invalid context_ref")
+        deadline = self._deadline(b.get("deadline"))
+        parent = None if b.get("caused_by") is None else ident(b["caused_by"])
+        ttl = b.get("ttl_s", spec["ttl"])
+        ttl = bounded(ttl, sg.MIN_TTL, sg.MAX_TTL)
+        hit = sg.tripwire([event_id, sender, *(to or []), target, digest, summary, action, context, deadline, parent])
+        if hit:
+            self._block(p.name, "secret:" + hit, event_id, now)
+            raise Rejected(400, "secret-like content rejected")
+        content = hashlib.sha256(json.dumps(
+            [kind, sender, to, target, digest, summary, parent, ttl, action, context, deadline], allow_nan=False).encode()).hexdigest()
+        err = None
+        with self.tx() as db:
+            old = db.execute("SELECT seq,content,publisher,expires_at FROM signal_ids WHERE event_id=?", (event_id,)).fetchone()
+            if old:
+                # Another publisher learns only that the id is taken, nothing about content or seq.
+                if old["publisher"] != p.name:
+                    raise Conflict("event_id unavailable")
+                if old["content"] != content:
+                    raise Conflict("event_id reused with different content")
+                return {"event_id": event_id, "seq": old["seq"], "duplicate": True, "expires_at": old["expires_at"]}
+            depth = 0
+            if parent is not None:
+                # A parent the publisher could not read looks exactly like a missing one.
+                where, vparams = self._visible(p, None)
+                # Expired parents also look missing (same response as an unknown or unreadable one).
+                prow = db.execute(f"SELECT depth FROM signals WHERE event_id=? AND expires_at>? AND (publisher=? OR {where})",
+                                  (parent, now, p.name, *vparams)).fetchone()
+                if prow is None:
+                    err = (400, "unknown caused_by", "unknown_cause")
+                else:
+                    depth = prow["depth"] + 1
+                    if depth > self.signal_max_depth:
+                        err = (400, "caused_by depth limit exceeded", "depth")
+            if err is None:
+                n, window = self.signal_rate
+                recent = db.execute("SELECT COUNT(*) FROM signals WHERE publisher=? AND created_at>?",
+                                    (p.name, now - window)).fetchone()[0]
+                if recent >= n:
+                    err = (429, "rate limit", "rate_limit")
+            if err is None and everyone:
+                n, window = sg.ALL_RATE
+                recent = db.execute("SELECT COUNT(*) FROM signals WHERE publisher=? AND (recipient IS NULL OR recipient='all') AND created_at>?",
+                                    (p.name, now - window)).fetchone()[0]
+                if recent >= n:
+                    err = (429, "rate limit for 'all'", "all_rate_limit")
+            if err is None:
+                cur = db.execute(
+                    """INSERT INTO signals(event_id,content,type,sender,recipient,publisher,ref,sha256,summary,
+                       caused_by,depth,created_at,expires_at,requested_action,context_ref,deadline)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (event_id, content, kind, sender, None if to is None else ",".join(to), p.name, target, digest,
+                     summary, parent, depth, now, now + ttl, action, context, deadline))
+                db.execute("INSERT INTO signal_ids(event_id,content,seq,publisher,expires_at) VALUES(?,?,?,?,?)",
+                           (event_id, content, cur.lastrowid, p.name, now + ttl))
+                db.executemany("INSERT INTO signal_targets(seq,target) VALUES(?,?)",
+                               [(cur.lastrowid, t) for t in to or ()])
+                return {"event_id": event_id, "seq": cur.lastrowid, "duplicate": False, "expires_at": now + ttl}
+        self._block(p.name, err[2], event_id, now)
+        raise Rejected(err[0], err[1])
+
+    def _block(self, seat, reason, event_id, now):
+        keep = isinstance(event_id, str) and len(event_id) <= 100 and not sg.tripwire_text(event_id)
+        try:
+            with self.tx() as db:
+                db.execute("INSERT INTO signal_blocked(at,seat,reason,event_id) VALUES(?,?,?,?)",
+                           (now, seat, reason, event_id if keep else None))
+        except sqlite3.Error:
+            pass  # recording is best effort; the refusal itself still stands
+
+    @staticmethod
+    def _visible(p, topic):
+        """SQL fragment + params restricting signals to those `p` may see.
+
+        Legacy broadcast (no recipient) and "all" go to every subscriber; a
+        seat-addressed signal (one or several) only to those seats (or
+        `seat:suffix`); `topic:<t>` only to an explicit topic subscription.
+        Admin sees everything.
+        """
+        if "admin" in p.scopes:
+            return "1=1", []
+        # Exact, case-sensitive prefix test (LIKE would fold case and treat % and _ as wildcards).
+        prefix = p.name + ":"
+        hit, params = ["target IN ('all',?)", "substr(target,1,?)=?"], [p.name, len(prefix), prefix]
+        if topic:
+            hit.append("target=?")
+            params.append("topic:" + topic)
+        return ("(recipient IS NULL OR EXISTS(SELECT 1 FROM signal_targets t WHERE t.seq=signals.seq AND ("
+                + " OR ".join(hit) + ")))"), params
+
+    def signals(self, q, p=ADMIN):
+        require(p, "subscribe")
+        limit = bounded(int(q.get("limit", 100)), 1, 1000)
+        topic = ident(q["topic"]) if q.get("topic") else None
+        consumer = ident(q.get("consumer") or p.name)
+        require_owner(p, consumer)
+        now = time.time()
+        where, params = self._visible(p, topic)
+        with self.tx(write=False) as db:
+            if "after" in q:
+                after = bounded(int(q["after"]), 0, 2**62)
+            else:
+                row = db.execute("SELECT seq FROM signal_cursors WHERE consumer=?", (consumer,)).fetchone()
+                after = row["seq"] if row else 0
+            top = db.execute("SELECT COALESCE(MAX(seq),0) FROM signals").fetchone()[0]
+            rows = db.execute(f"SELECT * FROM signals WHERE seq>? AND expires_at>? AND {where} ORDER BY seq LIMIT ?",
+                              (after, now, *params, limit)).fetchall()
+        out = [self._signal_row(r) for r in rows]
+        # With nothing visible, everything up to `top` was scanned, so the cursor may skip it.
+        nxt = out[-1]["seq"] if len(out) == limit else max(top, after)
+        return {"signals": out, "next_after": nxt}
+
+    def ack(self, b, p=ADMIN):
+        require(p, "subscribe")
+        consumer = ident(b.get("consumer") or p.name)
+        require_owner(p, consumer)
+        seq = bounded(b["seq"], 0, 2**62)
+        with self.tx() as db:
+            db.execute("""INSERT INTO signal_cursors(consumer,seq,updated) VALUES(?,?,?)
+                ON CONFLICT(consumer) DO UPDATE SET seq=MAX(seq,excluded.seq), updated=excluded.updated""",
+                       (consumer, seq, time.time()))
+            cur = db.execute("SELECT seq FROM signal_cursors WHERE consumer=?", (consumer,)).fetchone()[0]
+        return {"consumer": consumer, "seq": cur}
+
+    def signal_stats(self, db, now):
+        total, live = db.execute("SELECT COUNT(*), COUNT(CASE WHEN expires_at>? THEN 1 END) FROM signals", (now,)).fetchone()
+        blocked = {r[0]: r[1] for r in db.execute("SELECT reason,COUNT(*) FROM signal_blocked GROUP BY reason")}
+        return {"published": total, "live": live, "blocked": blocked,
+                "last_seq": db.execute("SELECT COALESCE(MAX(seq),0) FROM signals").fetchone()[0]}
+
     def ready(self):
         with self.tx(write=False) as db:
             return {"ok": True, "schema_version": db.execute("PRAGMA user_version").fetchone()[0]}
@@ -484,7 +752,11 @@ class Store:
             sv = db.execute("""DELETE FROM services WHERE state='stale' AND seen<?
                 AND NOT EXISTS (SELECT 1 FROM desired d WHERE d.id=services.id
                                 AND d.state IN ('active','paused'))""", (cutoff,)).rowcount
-        return {"jobs": len(ids), "events": ev, "services": sv}
+            db.execute("DELETE FROM signal_targets WHERE seq IN (SELECT seq FROM signals WHERE expires_at<?)", (cutoff,))
+            sig = db.execute("DELETE FROM signals WHERE expires_at<?", (cutoff,)).rowcount
+            db.execute("DELETE FROM signal_ids WHERE expires_at<?", (cutoff - sg.ID_KEEP,))
+            blk = db.execute("DELETE FROM signal_blocked WHERE at<?", (cutoff,)).rowcount
+        return {"jobs": len(ids), "events": ev, "services": sv, "signals": sig, "signal_blocked": blk}
 
     def backup(self, dest):
         """Online, consistent copy via the SQLite backup API, then integrity check."""
@@ -520,9 +792,13 @@ class Store:
         name = ident(name)
         if name == "admin":
             raise ValueError("reserved name")
+        if name in ("topic", sg.EXTERNAL) or name.startswith(("topic:", sg.EXTERNAL + ":")):
+            raise ValueError("reserved name")
         scopes = sorted(set(scopes))
         if not scopes or any(s not in SCOPES for s in scopes):
             raise ValueError(f"scopes must be from {SCOPES}")
+        if "proxy" in scopes and scopes != ["proxy"]:
+            raise ValueError("proxy scope must be the only scope")
         kinds = sorted({ident(k) for k in kinds}) if kinds else None
         token = "ait_" + secrets.token_urlsafe(32)
         with self.tx() as db:

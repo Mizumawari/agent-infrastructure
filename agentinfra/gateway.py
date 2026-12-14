@@ -15,13 +15,27 @@ import stat
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 MAX_BYTES = 2 * 1024 * 1024
 NAME = re.compile(r"[a-z][a-z0-9-]{0,63}")
 EXPORTS = ("status", "catalog", "features", "experiments", "bots", "manifest", "artifacts")
 DEFAULT_MAX_AGE_CAP = 7 * 86400
+
+# External signal API: stricter than the internal one (2048 B, 30 s, 30/min).
+SIGNAL_MAX_BODY = 1024
+SIGNAL_MAX_WAIT = 10
+SIGNAL_MAX_LIMIT = 100
+SIGNAL_QUERY = ("after", "wait", "limit", "topic")
+SIGNAL_RPM = 10                 # publishes per client per minute
+SIGNAL_POLLERS = 2              # concurrent long-polls held by the gateway
+UPSTREAM_MAX = 512 * 1024
+PROXY_TOKEN_ENV = "GATEWAY_PROXY_TOKEN"
+SIGNAL_SEAT = "ext:"             # external seat = ext:<client>; internal seats can never collide with it
 
 
 def _no_constants(x):
@@ -40,6 +54,12 @@ def load_clients(path):
             raise ValueError("invalid or duplicate client")
         if not isinstance(allowed, list) or not set(allowed) <= set(EXPORTS):
             raise ValueError("invalid export permissions")
+        perm = cfg.get("signals", {})
+        if (not isinstance(perm, dict) or not set(perm) <= {"publish", "subscribe"}
+                or any(type(v) is not bool for v in perm.values())):
+            raise ValueError("invalid signal permissions")
+        if any(perm.values()) and name in ("admin", "topic"):
+            raise ValueError("reserved client name")
         seen.add(digest)
     return data
 
@@ -53,6 +73,32 @@ def authenticate(clients, header):
         if hmac.compare_digest(digest, cfg["sha256"]):
             result = name
     return result
+
+
+def signal_query(raw):
+    """Validate an external subscribe query and return the upstream one.
+
+    Unknown keys and non-integers are refused; `wait` and `limit` are clamped to
+    the external ceilings. Cursor storage (`consumer`) is never reachable.
+    """
+    if not set(raw) <= set(SIGNAL_QUERY):
+        raise ValueError("unknown parameter")
+    out = {}
+    for key, cap in (("after", None), ("wait", SIGNAL_MAX_WAIT), ("limit", SIGNAL_MAX_LIMIT)):
+        if key in raw:
+            if not re.fullmatch(r"[0-9]{1,18}", raw[key]):
+                raise ValueError("invalid " + key)
+            out[key] = min(int(raw[key]), cap) if cap else int(raw[key])
+    if "topic" in raw:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", raw["topic"]):
+            raise ValueError("invalid topic")
+        out["topic"] = raw["topic"]
+    return out
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 
 def access_claims(token):
@@ -128,8 +174,14 @@ class Gateway(ThreadingHTTPServer):
 
     def __init__(self, address, root, clients, max_age=900, rpm=30, clients_path=None,
                  access_aud=None, require_access=False, max_concurrency=8, unauth_rpm=60,
-                 max_age_cap=DEFAULT_MAX_AGE_CAP):
+                 max_age_cap=DEFAULT_MAX_AGE_CAP, internal_url=None, proxy_token=None, signal_rpm=SIGNAL_RPM):
         super().__init__(address, Handler)
+        # Signals are proxied to the internal API with a proxy-scope token held only in memory.
+        self.internal_url = internal_url.rstrip("/") if internal_url and proxy_token else None
+        self.proxy_token = proxy_token
+        self.signal_rates = RateLimiter(signal_rpm)
+        self.pollers = threading.BoundedSemaphore(SIGNAL_POLLERS)
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
         self.root, self.clients, self.max_age, self.max_age_cap = root, clients, max_age, max_age_cap
         self.clients_path = clients_path
         self.require_access = require_access or bool(access_aud)
@@ -194,12 +246,15 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self.server.slots.release()
 
-    def _get(self):
+    def _auth(self):
+        """Access tripwire + bearer. Returns (clients, name), or None after replying."""
         if not self._access_ok():
             self.close_connection = True
             if not self.server.unauth.permit("-"):
-                return self.respond(429, {"error": "rate_limited"})
-            return self.respond(401, {"error": "access_required"})
+                self.respond(429, {"error": "rate_limited"})
+            else:
+                self.respond(401, {"error": "access_required"})
+            return None
         # One snapshot per request: a SIGHUP reload swaps server.clients atomically,
         # so authentication and authorization must both use the same map.
         clients = self.server.clients
@@ -207,15 +262,27 @@ class Handler(BaseHTTPRequestHandler):
         if not name:
             self.close_connection = True
             if not self.server.unauth.permit("-"):
-                return self.respond(429, {"error": "rate_limited"})
-            return self.respond(401, {"error": "unauthorized"})
+                self.respond(429, {"error": "rate_limited"})
+            else:
+                self.respond(401, {"error": "unauthorized"})
+            return None
         if not self.server.rates.permit(name):
-            return self.respond(429, {"error": "rate_limited"}, name)
+            self.respond(429, {"error": "rate_limited"}, name)
+            return None
+        return clients, name
+
+    def _get(self):
+        auth = self._auth()
+        if auth is None:
+            return
+        clients, name = auth
         path = self.path.split("?", 1)[0]
         if path == "/health":
             return self.respond(200, {"ok": True}, name)
         if path == "/v1/exports":
             return self.respond(200, {"exports": clients[name]["exports"]}, name)
+        if path == "/v1/signals":
+            return self._signals(clients[name], name, "GET")
         prefix = "/v1/exports/"
         export = path[len(prefix):] if path.startswith(prefix) else ""
         if export not in EXPORTS:
@@ -234,12 +301,92 @@ class Handler(BaseHTTPRequestHandler):
         if not self.server.slots.acquire(blocking=False):
             return self.respond(503, {"error": "busy"})
         try:
-            # Write methods are never authenticated, so they share the unauthenticated budget.
+            if self.path.split("?", 1)[0] == "/v1/signals":
+                auth = self._auth()
+                if auth is None:
+                    return
+                if self.command != "POST":  # publishing is POST only; PUT/PATCH/DELETE never reach upstream
+                    return self.respond(405, {"error": "method_not_allowed"}, auth[1], "signals")
+                return self._signals(auth[0][auth[1]], auth[1], "POST")
+            # Other write methods are never authenticated, so they share the unauthenticated budget.
             if not self.server.unauth.permit("-"):
                 return self.respond(429, {"error": "rate_limited"})
             return self.respond(405, {"error": "read_only"})
         finally:
             self.server.slots.release()
+
+    def _signals(self, cfg, name, method):
+        """External signal API: authorize here, validate, then proxy to the internal API."""
+        perm = cfg.get("signals", {})
+        mine = "publish" if method == "POST" else "subscribe"
+        if not perm.get(mine):
+            return self.respond(403, {"error": "forbidden"}, name, "signals")
+        if not self.server.internal_url:
+            return self.respond(503, {"error": "signals_unavailable"}, name, "signals")
+        scopes = ",".join(s for s, k in (("signal", "publish"), ("subscribe", "subscribe")) if perm.get(k))
+        if method == "POST":
+            if self.headers.get("Transfer-Encoding"):
+                return self.respond(400, {"error": "invalid_request"}, name, "signals")
+            try:
+                size = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                return self.respond(400, {"error": "invalid_request"}, name, "signals")
+            if size > SIGNAL_MAX_BODY:
+                return self.respond(413, {"error": "too_large"}, name, "signals")
+            if size < 1:
+                return self.respond(400, {"error": "invalid_request"}, name, "signals")
+            if not self.server.signal_rates.permit(name):
+                return self.respond(429, {"error": "rate_limited"}, name, "signals")
+            try:
+                body = json.loads(self.rfile.read(size), parse_constant=_no_constants)
+                if not isinstance(body, dict):
+                    raise ValueError("object expected")
+                data = json.dumps(body, allow_nan=False).encode()
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                return self.respond(400, {"error": "invalid_request"}, name, "signals")
+            code, out = self._upstream("POST", "", None, data, name, scopes, 5)
+            return self.respond(code, out, name, "signals")
+        try:
+            query = signal_query(dict(parse_qsl(urlsplit(self.path).query, keep_blank_values=True)))
+        except ValueError:
+            return self.respond(400, {"error": "invalid_request"}, name, "signals")
+        held = False
+        if query.get("wait"):
+            held = self.server.pollers.acquire(blocking=False)
+            if not held:
+                query["wait"] = 0  # degrade to an immediate answer rather than pile up waiters
+        try:
+            code, out = self._upstream("GET", "", query, None, name, scopes, query.get("wait", 0) + 5)
+        finally:
+            if held:
+                self.server.pollers.release()
+        return self.respond(code, out, name, "signals")
+
+    def _upstream(self, method, suffix, query, data, name, scopes, timeout):
+        """One proxied call. The seat is ext:<authenticated client name>, never client input."""
+        url = self.server.internal_url + "/v1/signals" + suffix + ("?" + urlencode(query) if query else "")
+        headers = {"Authorization": "Bearer " + self.server.proxy_token, "X-Infra-Act-As": SIGNAL_SEAT + name,
+                   "X-Infra-Act-Scopes": scopes}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with self.server.opener.open(req, timeout=timeout) as r:
+                code, raw = r.status, r.read(UPSTREAM_MAX + 1)
+        except urllib.error.HTTPError as e:
+            code, raw = e.code, e.read(UPSTREAM_MAX + 1)
+        except (OSError, ValueError):
+            return 503, {"error": "signals_unavailable"}
+        try:
+            out = json.loads(raw) if len(raw) <= UPSTREAM_MAX else None
+        except ValueError:
+            out = None
+        if code == 200 and isinstance(out, dict):
+            return 200, out
+        if code in (400, 403, 404, 409, 413, 429) and isinstance(out, dict) and isinstance(out.get("error"), str):
+            return code, {"error": out["error"][:200]}
+        # Upstream 401/5xx or garbage means our own wiring is broken; do not leak its detail.
+        return 503, {"error": "signals_unavailable"}
 
     do_PUT = do_PATCH = do_DELETE = do_POST
 
@@ -262,7 +409,15 @@ def main(argv=None):
                         "'off' for routes without Access (e.g. Tailscale Funnel; bearer token remains the "
                         "authentication of record). Default: require when --require-access/--access-aud "
                         "is given, otherwise off")
+    p.add_argument("--internal-url", help="internal API base (e.g. http://127.0.0.1:8765); enables /v1/signals. "
+                   f"The proxy-scope token is read from ${PROXY_TOKEN_ENV}, never from arguments")
+    p.add_argument("--signal-rpm", type=int, default=SIGNAL_RPM, help="signal publishes per client per minute")
     a = p.parse_args(argv)
+    proxy_token = os.environ.get(PROXY_TOKEN_ENV, "")
+    if a.internal_url and (not a.internal_url.startswith(("http://", "https://")) or len(proxy_token) < 32):
+        p.error(f"--internal-url needs an http(s) URL and ${PROXY_TOKEN_ENV} (>= 32 chars)")
+    if not 1 <= a.signal_rpm <= 60:
+        p.error("invalid limits")
     if not 1 <= a.max_age <= a.max_age_cap <= 30 * 86400 or not 1 <= a.rpm <= 120 or not 1 <= a.unauth_rpm <= 600:
         p.error("invalid limits")
     modes = set(a.access_mode or [])
@@ -275,8 +430,10 @@ def main(argv=None):
         p.error("--access-mode off conflicts with --require-access/--access-aud")
     require_access = access_mode == "require" or a.require_access or bool(a.access_aud)
     server = Gateway(("127.0.0.1", a.port), a.root, load_clients(a.clients), a.max_age, a.rpm, a.clients,
-                     a.access_aud, require_access, a.max_concurrency, a.unauth_rpm, a.max_age_cap)
-    print(json.dumps({"access_mode": "require" if require_access else "off", "port": a.port}), flush=True)
+                     a.access_aud, require_access, a.max_concurrency, a.unauth_rpm, a.max_age_cap,
+                     a.internal_url, proxy_token, a.signal_rpm)
+    print(json.dumps({"access_mode": "require" if require_access else "off", "port": a.port,
+                      "signals": bool(server.internal_url)}), flush=True)
 
     def reload(*_):
         try:
