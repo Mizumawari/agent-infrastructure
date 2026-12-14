@@ -75,12 +75,35 @@ def authenticate(clients, header):
     return result
 
 
-def signal_query(raw):
+def own_consumer(raw, seat):
+    """Strip an optional `consumer` that names the caller's own seat.
+
+    The durable inbox always sends consumer=<seat>. It is accepted only when it
+    equals the authenticated seat exactly (`seat` is None → never accepted) and
+    is never forwarded: upstream the seat comes from X-Infra-Act-As alone.
+    """
+    if "consumer" not in raw:
+        return raw
+    if seat is None or raw["consumer"] != seat:
+        raise ValueError("consumer must be the authenticated seat")
+    return {k: v for k, v in raw.items() if k != "consumer"}
+
+
+def _unique_pairs(pairs):
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate key")
+    return out
+
+
+def signal_query(raw, seat=None):
     """Validate an external subscribe query and return the upstream one.
 
     Unknown keys and non-integers are refused; `wait` and `limit` are clamped to
-    the external ceilings. Cursor storage (`consumer`) is never reachable.
+    the external ceilings. `consumer` is accepted only as the caller's own seat
+    and is stripped, so another seat's cursor is never reachable.
     """
+    raw = own_consumer(raw, seat)
     if not set(raw) <= set(SIGNAL_QUERY):
         raise ValueError("unknown parameter")
     out = {}
@@ -363,12 +386,15 @@ class Handler(BaseHTTPRequestHandler):
             if not ack and not self.server.signal_rates.permit(name):
                 return self.respond(429, {"error": "rate_limited"}, name, "signals")
             try:
-                body = json.loads(self.rfile.read(size), parse_constant=_no_constants)
+                body = json.loads(self.rfile.read(size), parse_constant=_no_constants,
+                                  object_pairs_hook=_unique_pairs if ack else None)
                 if not isinstance(body, dict):
                     raise ValueError("object expected")
                 if ack:
                     # The consumer is the authenticated seat, never client input:
-                    # only {"seq": <int>} is accepted, anything else is refused.
+                    # {"seq": <int>} plus an optional consumer equal to ext:<client>,
+                    # which is stripped; anything else is refused.
+                    body = own_consumer(body, SIGNAL_SEAT + name)
                     seq = body.get("seq")
                     if set(body) != {"seq"} or not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
                         raise ValueError("ack body must be {seq: int >= 0}")
@@ -378,7 +404,8 @@ class Handler(BaseHTTPRequestHandler):
             code, out = self._upstream("POST", "/ack" if ack else "", None, data, name, scopes, 5)
             return self.respond(code, out, name, "signals")
         try:
-            query = signal_query(dict(parse_qsl(urlsplit(self.path).query, keep_blank_values=True)))
+            query = signal_query(_unique_pairs(parse_qsl(urlsplit(self.path).query, keep_blank_values=True)),
+                                 SIGNAL_SEAT + name)
         except ValueError:
             return self.respond(400, {"error": "invalid_request"}, name, "signals")
         held = False

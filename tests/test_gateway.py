@@ -8,10 +8,11 @@ import threading
 import time
 import unittest
 import urllib.error
+from unittest import mock
 import urllib.request
 from pathlib import Path
 
-from agentinfra.gateway import (MAX_BYTES, Gateway, access_claims, authenticate, load_clients, main, read_export,
+from agentinfra.gateway import (MAX_BYTES, Gateway, Handler, access_claims, authenticate, load_clients, main, read_export,
                                 signal_query)
 from agentinfra.server import Server
 from agentinfra.store import Principal, Store
@@ -311,7 +312,7 @@ class SignalsHTTP(unittest.TestCase):
                            Principal("muse", frozenset({"signal"}), None))
         got = self.ext("dot", "/v1/signals?after=0")[1]
         self.assertEqual([x["event_id"] for x in got["signals"]], ["r2"])
-        # unknown/internal-only parameters are refused; a consumer cursor cannot be chosen
+        # unknown/internal-only parameters are refused; another seat's cursor cannot be chosen
         self.assertEqual(self.ext("dot", "/v1/signals?consumer=muse")[0], 400)
         self.assertEqual(self.ext("dot", "/v1/signals?after=x")[0], 400)
 
@@ -332,6 +333,66 @@ class SignalsHTTP(unittest.TestCase):
         for bad in ({"wait": "-1"}, {"wait": "1.5"}, {"consumer": "x"}, {"topic": "a b"}):
             with self.assertRaises(ValueError):
                 signal_query(bad)
+        # consumer: only the caller's own seat, and it is stripped from the upstream query
+        self.assertEqual(signal_query({"after": "3", "consumer": "ext:dot"}, "ext:dot"), {"after": 3})
+        for seat, bad in ((None, "ext:dot"), ("ext:dot", "ext:reader"), ("ext:dot", "dot"), ("ext:dot", ""),
+                          ("ext:dot", "ext:dot:w1"), ("ext:dot", "EXT:dot")):
+            with self.assertRaises(ValueError):
+                signal_query({"consumer": bad}, seat)
+
+    def upstream_spy(self):
+        spy = mock.patch.object(Handler, "_upstream", autospec=True, side_effect=Handler._upstream)
+        self.addCleanup(spy.stop)
+        return spy.start()
+
+    def cursor(self, seat):
+        row = sqlite3.connect(self.store.path).execute(
+            "SELECT seq FROM signal_cursors WHERE consumer=?", (seat,)).fetchone()
+        return row and row[0]
+
+    def test_inbox_consumer_via_gateway(self):
+        mus = Principal("muse", frozenset({"signal"}), None)
+        for i in (1, 2):
+            self.store.publish({"event_id": f"c{i}", "type": "note.posted", "ref": "x", "to": "ext:dot"}, mus)
+        spy = self.upstream_spy()
+        # matching consumer: GET and ack succeed; consumer is not forwarded upstream
+        code, out = self.ext("dot", "/v1/signals?after=0&consumer=ext:dot")
+        self.assertEqual((code, [x["event_id"] for x in out["signals"]]), (200, ["c1", "c2"]))
+        self.assertNotIn("consumer", spy.call_args.args[3])
+        code, out = self.ext("dot", "/v1/signals/ack", {"seq": 1, "consumer": "ext:dot"})
+        self.assertEqual((code, out), (200, {"consumer": "ext:dot", "seq": 1}))
+        self.assertEqual(json.loads(spy.call_args.args[4]), {"seq": 1})
+        self.assertEqual(self.cursor("ext:dot"), 1)
+        # mismatched / duplicated consumer: 400, upstream not called, cursors unchanged
+        spy.reset_mock()
+        for q in ("consumer=muse", "consumer=ext:reader", "consumer=dot", "consumer=", "consumer=ext:dot:w1",
+                  "consumer=ext:dot&consumer=muse", "consumer=muse&consumer=ext:dot", "after=0&after=1"):
+            self.assertEqual(self.ext("dot", "/v1/signals?" + q)[0], 400, q)
+        for bad in ({"seq": 2, "consumer": "muse"}, {"seq": 2, "consumer": "ext:reader"},
+                    {"seq": 2, "consumer": "dot"}, {"seq": 2, "consumer": None}, {"seq": 2, "consumer": ["ext:dot"]},
+                    {"consumer": "ext:dot"}, {"seq": 2, "consumer": "ext:dot", "extra": 1}):
+            self.assertEqual(self.ext("dot", "/v1/signals/ack", bad)[0], 400, bad)
+        dup = b'{"seq": 2, "consumer": "muse", "consumer": "ext:dot"}'
+        self.assertEqual(self.ext("dot", "/v1/signals/ack", dup)[0], 400)
+        self.assertEqual(self.ext("reader", "/v1/signals/ack", {"seq": 2, "consumer": "ext:dot"})[0], 400)
+        self.assertEqual(spy.call_count, 0)
+        self.assertEqual((self.cursor("ext:dot"), self.cursor("ext:reader"), self.cursor("muse")), (1, None, None))
+        # extra keys are still refused alongside a valid consumer
+        for q in ("consumer=ext:dot&cursor=1", "consumer=ext:dot&from=muse"):
+            self.assertEqual(self.ext("dot", "/v1/signals?" + q)[0], 400, q)
+        self.assertEqual(spy.call_count, 0)
+
+    def test_inbox_journal_via_gateway(self):
+        from agentinfra.client import Client
+        from agentinfra.inbox import inbox
+        self.store.publish({"event_id": "j1", "type": "note.posted", "ref": "x", "to": "ext:dot"},
+                           Principal("muse", frozenset({"signal"}), None))
+        client = Client(self.base, self.tokens["dot"])
+        with inbox(Path(self.tmp.name) / "inbox.db", "gw", consumer="ext:dot") as j:
+            self.assertEqual(j.receive(client), 1)
+            self.assertEqual(j.process({}.get, lambda e: "receipt"), 1)
+            self.assertEqual(j.flush_ack(client), 1)
+        self.assertEqual(self.cursor("ext:dot"), 1)
 
     def test_delegation_cannot_be_forged(self):
         sigs = {"event_id": "d1", "type": "note.posted", "ref": "x", "to": "muse"}
