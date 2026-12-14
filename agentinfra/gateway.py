@@ -204,7 +204,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def setup(self):
         super().setup()
-        self.connection.settimeout(5)
+        # Funnel relay can trickle request bytes over several seconds; a 5 s
+        # socket timeout dropped such requests before they were logged and
+        # the ingress returned 503 (dot self-test, 2026-12-14).
+        self.connection.settimeout(30)
 
     def log_message(self, *args):
         pass
