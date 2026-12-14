@@ -21,6 +21,7 @@ python3 -m unittest discover -s tests -v
 | `agentinfra/store.py` | SQLite state, validation, authorization, migrations |
 | `agentinfra/server.py` | HTTP API, sweeper, access log |
 | `agentinfra/client.py` | Client library, `run_worker`, heartbeat probes |
+| `agentinfra/chain.py` | Opt-in next-seat chain guard ([docs/signal-chain.md](docs/signal-chain.md)) |
 | `infra.py` | `serve` (default), `token`, `backup`, `prune`, `sweep` |
 | `client.py` | CLI for every API call |
 

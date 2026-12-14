@@ -23,8 +23,9 @@ def _ref(value):
     return value
 
 
-# Fields the server regenerates when an ID is legitimately reissued after its retention window.
-_SERVER_FIELDS = ("seq", "created_at", "expires_at")
+# Fields the server regenerates when an ID is legitimately reissued after its retention window,
+# plus "depth", which is server-derived and absent from payloads stored before it was exposed.
+_SERVER_FIELDS = ("seq", "created_at", "expires_at", "depth")
 _READ_ERRORS = (URLError, TimeoutError, ConnectionError, http.client.IncompleteRead)
 
 
