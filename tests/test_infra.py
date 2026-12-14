@@ -586,6 +586,10 @@ class SignalTests(unittest.TestCase):
         self.assertTrue(all(isinstance(c["updated"], float) for c in out["cursors"]))
         with self.assertRaises(Exception):  # subscribe scope required
             self.s.cursors(Principal("muse", frozenset({"signal"}), None))
+        # ack past the last issued seq clamps instead of skipping future signals
+        self.assertEqual(self.s.ack({"seq": 2**62}, sub), {"consumer": "muse", "seq": 2})
+        self.dot.publish("c3", "note.posted", "r", to="muse")
+        self.assertEqual([x["event_id"] for x in self.s.signals({}, sub)["signals"]], ["c3"])
 
     def test_long_poll_timeout_and_wakeup(self):
         t0 = time.monotonic()

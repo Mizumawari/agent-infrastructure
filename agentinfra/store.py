@@ -710,6 +710,12 @@ class Store:
         require_owner(p, consumer)
         seq = bounded(b["seq"], 0, 2**62)
         with self.tx() as db:
+            # Never ack past the last issued seq: an oversized ack would move
+            # the cursor beyond future signals and cannot be undone (the
+            # cursor never moves backwards), silently skipping deliveries.
+            top = db.execute("SELECT MAX(COALESCE((SELECT MAX(seq) FROM signals),0),"
+                             "COALESCE((SELECT MAX(seq) FROM signal_ids),0))").fetchone()[0]
+            seq = min(seq, top)
             db.execute("""INSERT INTO signal_cursors(consumer,seq,updated) VALUES(?,?,?)
                 ON CONFLICT(consumer) DO UPDATE SET seq=MAX(seq,excluded.seq), updated=excluded.updated""",
                        (consumer, seq, time.time()))
