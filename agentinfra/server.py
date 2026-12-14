@@ -9,7 +9,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlsplit
 
-from .store import Conflict, Forbidden, Store, bounded, obj
+from . import signals as sg
+from .store import Conflict, Forbidden, Rejected, Store, bounded, delegate, obj
 
 MAX_BODY = 32768
 
@@ -28,6 +29,7 @@ class Server(ThreadingHTTPServer):
         self.store = store
         self.admin_token = admin_token
         self.slots = threading.BoundedSemaphore(max_concurrency)
+        self.poll_slots = threading.BoundedSemaphore(max(1, max_concurrency // 4))
         self.started = time.time()
         self.counts = {}
         self.counts_lock = threading.Lock()
@@ -69,6 +71,27 @@ class Handler(BaseHTTPRequestHandler):
         size = bounded(int(self.headers.get("Content-Length", "0")), 1, MAX_BODY)
         return obj(json.loads(self.rfile.read(size), parse_constant=_no_constants))
 
+    def _poll(self, query, p):
+        """Long poll: wait up to `wait` seconds (cap 30) for a visible signal.
+
+        Waiters are capped separately from request slots; without a free
+        waiter slot the call degrades to an immediate answer.
+        """
+        wait = bounded(int(query.get("wait", 0)), 0, sg.MAX_WAIT)
+        s = self.server.store
+        result = s.signals(query, p)
+        if result["signals"] or not wait or not self.server.poll_slots.acquire(blocking=False):
+            return result
+        try:
+            deadline = time.monotonic() + wait
+            while not result["signals"] and time.monotonic() < deadline:
+                time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+                q = dict(query, after=str(result["next_after"]))
+                result = s.signals(q, p)
+        finally:
+            self.server.poll_slots.release()
+        return result
+
     def _route(self, method, path, query, p):
         s = self.server.store
         if method == "GET":
@@ -90,6 +113,8 @@ class Handler(BaseHTTPRequestHandler):
                 return "/v1/desired", lambda: {"desired": s.desired(p)}
             if path == "/v1/events":
                 return "/v1/events", lambda: s.events(query, p)
+            if path == "/v1/signals":
+                return "/v1/signals", lambda: self._poll(query, p)
             if path.startswith("/v1/jobs/"):
                 rest = path.removeprefix("/v1/jobs/")
                 if rest.endswith("/events"):
@@ -104,7 +129,8 @@ class Handler(BaseHTTPRequestHandler):
         if method == "POST":
             routes = {"/v1/heartbeat": s.heartbeat, "/v1/jobs": s.submit, "/v1/claim": s.claim,
                       "/v1/renew": s.renew, "/v1/finish": s.finish, "/v1/cancel": s.cancel,
-                      "/v1/desired": s.set_desired}
+                      "/v1/desired": s.set_desired,
+                      "/v1/signals": s.publish, "/v1/signals/ack": s.ack}
             if path in routes:
                 fn = routes[path]
                 return path, lambda: fn(self._body(), p)
@@ -126,12 +152,20 @@ class Handler(BaseHTTPRequestHandler):
                 return
             principal = p.name
             url = urlsplit(self.path)
+            act_as = self.headers.get("X-Infra-Act-As")
+            if act_as is not None:
+                if url.path != "/v1/signals":  # delegation reaches the signal endpoint only
+                    raise Forbidden("delegation not allowed here")
+                p = delegate(p, act_as, self.headers.get("X-Infra-Act-Scopes", ""))
+                principal += ">" + p.name
             query = dict(parse_qsl(url.query, keep_blank_values=False))
             route, fn = self._route(method, url.path, query, p)
             if fn is None:
                 status = self.reply(404, {"error": "not found"})
                 return
             status = self.reply(200, fn())
+        except Rejected as e:
+            status = self.reply(e.status, {"error": str(e)})
         except Forbidden as e:
             status = self.reply(403, {"error": str(e)})
         except Conflict as e:
