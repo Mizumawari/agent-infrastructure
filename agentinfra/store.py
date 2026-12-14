@@ -713,12 +713,16 @@ class Store:
             # Never ack past the last issued seq: an oversized ack would move
             # the cursor beyond future signals and cannot be undone (the
             # cursor never moves backwards), silently skipping deliveries.
-            top = db.execute("SELECT MAX(COALESCE((SELECT MAX(seq) FROM signals),0),"
+            # sqlite_sequence is the AUTOINCREMENT high-water mark: it survives
+            # pruning of the latest signal and its id record.
+            top = db.execute("SELECT MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name='signals'),0),"
+                             "COALESCE((SELECT MAX(seq) FROM signals),0),"
                              "COALESCE((SELECT MAX(seq) FROM signal_ids),0))").fetchone()[0]
             seq = min(seq, top)
+            # MIN(...,top) also repairs an oversized cursor stored before clamping existed.
             db.execute("""INSERT INTO signal_cursors(consumer,seq,updated) VALUES(?,?,?)
-                ON CONFLICT(consumer) DO UPDATE SET seq=MAX(seq,excluded.seq), updated=excluded.updated""",
-                       (consumer, seq, time.time()))
+                ON CONFLICT(consumer) DO UPDATE SET seq=MIN(MAX(seq,excluded.seq),?), updated=excluded.updated""",
+                       (consumer, seq, time.time(), top))
             cur = db.execute("SELECT seq FROM signal_cursors WHERE consumer=?", (consumer,)).fetchone()[0]
         return {"consumer": consumer, "seq": cur}
 
