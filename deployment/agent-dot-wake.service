@@ -1,0 +1,27 @@
+[Unit]
+Description=dot wake adapter: turn new decision signals for ext:dot into one signal for Muse
+After=agent-infrastructure.service
+
+[Service]
+Type=oneshot
+# Seat dot-wake-adapter (token scope: signal only). Reads the internal DB read-only,
+# publishes to the loopback API only. No mail/GitHub credential on this host.
+User=agentinfra
+Group=agentinfra
+WorkingDirectory=/opt/agent-infrastructure
+# Holds DOT_WAKE_TOKEN only; root:root 0600 (systemd reads it as root before dropping to User=).
+EnvironmentFile=/etc/agent-infrastructure/dot-wake.env
+ExecStart=/usr/bin/python3 -m agentinfra.dot_wake --db /var/lib/agent-infrastructure/infra.db --state /var/lib/agent-infrastructure/dot-wake-state.json
+TimeoutStartSec=30
+MemoryMax=64M
+CPUQuota=10%
+NoNewPrivileges=true
+ProtectSystem=strict
+# DB dir must be writable for SQLite WAL -shm/-wal sidecars even with mode=ro; the state file lives there too.
+ReadWritePaths=/var/lib/agent-infrastructure
+ProtectHome=true
+PrivateTmp=true
+# Loopback API only (no PrivateNetwork: it would hide the host's 127.0.0.1:8765).
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
