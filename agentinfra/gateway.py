@@ -189,6 +189,26 @@ class Gateway(ThreadingHTTPServer):
         self.rates = RateLimiter(rpm)
         self.unauth = RateLimiter(unauth_rpm)  # one shared bucket for failed/absent auth
         self.slots = threading.BoundedSemaphore(max_concurrency)
+        # Cap connections still in the request-read phase (before do_GET /
+        # do_POST admission), so slow-trickling headers cannot spawn
+        # unbounded handler threads now that the socket timeout is 30 s.
+        self.connections = threading.BoundedSemaphore(32)
+
+    def process_request(self, request, client_address):
+        if not self.connections.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connections.release()
 
     def permit(self, name):  # backward compatible helper
         return self.rates.permit(name)
@@ -204,7 +224,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def setup(self):
         super().setup()
-        self.connection.settimeout(5)
+        # Funnel relay can trickle request bytes over several seconds; a 5 s
+        # socket timeout dropped such requests before they were logged and
+        # the ingress returned 503 (dot self-test, 2026-12-14).
+        self.connection.settimeout(30)
 
     def log_message(self, *args):
         pass
