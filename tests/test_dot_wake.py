@@ -110,7 +110,7 @@ class DotWakeTests(unittest.TestCase):
     def test_bundles_into_one_wake_and_advances_cursor(self):
         self.init()
         self.add("noise", to=("muse",))
-        first = self.add("evt-a", ref="repo:bot-workspace#29")
+        first = self.add("evt-a", ref="repo:example-workspace#29")
         last = self.add("evt-b", type="bundle.rejected")
         self.add("noise2", to=("muse",))
         pub = Recorder()
@@ -497,6 +497,15 @@ class DotWakeEndToEnd(unittest.TestCase):
         self.assertEqual((code, rep["action"], rep["count"]), (0, "woke", 20))
         wake = [x for x in self.muse.signals(after=0)["signals"] if x["event_id"].startswith("dot-wake-")]
         self.assertEqual([w["ref"] for w in wake], ["dot-wake"])
+
+    def test_action_can_be_overridden_via_env_or_arg(self):
+        t = [{"seq": 1, "event_id": "evt-1", "ref": "r"}]
+        self.assertEqual(dw.build_wake(t)["requested_action"], dw.DEFAULT_ACTION)
+        self.assertEqual(dw.build_wake(t, action="custom action")["requested_action"], "custom action")
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"DOT_WAKE_ACTION": "env action"}):
+            self.assertEqual(dw.build_wake(t)["requested_action"], "env action")
+            self.assertEqual(dw.build_wake(t, action="arg wins")["requested_action"], "arg wins")
 
     def test_wake_id_taken_by_another_seat_is_skipped_against_the_real_api(self):
         dw.run(str(self.dbpath), self.state, now=DAY, init_cursor=True)

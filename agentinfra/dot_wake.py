@@ -35,7 +35,8 @@ DAY_START, DAY_END = (6, 30), (21, 30)     # JST, [start, end)
 RATE = (6, 3600)                           # at most 6 wakes per rolling hour (by time the API accepted them)
 HISTORY_KEEP = 100
 DEFAULT_API = "http://127.0.0.1:8765"
-ACTION = "dot起動変換: [DOT-WAKE]メールを1通送る。手順docs/DOT-WAKE-ADAPTER-2026-12-14.md（bot-workspace）"
+DEFAULT_ACTION = "dot-wake: dispatch wake notification for target seat"
+ACTION = DEFAULT_ACTION
 MAX_SUMMARY, MAX_ACTION, MAX_CONTEXT = 280, 140, 200
 WAKE_REF = "dot-wake"                      # fixed: a target's ref may be up to 2000 chars
 BODY_BUDGET = MAX_SIGNAL_BYTES - 128       # serialized body cap, kept under the API's 413 limit
@@ -140,10 +141,11 @@ def body_size(body):
     return len(json.dumps(body, allow_nan=False))
 
 
-def build_wake(targets):
+def build_wake(targets, action=None):
     first, last = targets[0], targets[-1]
     listing = ", ".join(f"{t['event_id']}#{t['seq']}" for t in targets)
     head = f"ext:dot宛て判断系合図 {len(targets)}件"
+    req_action = action if action is not None else (os.environ.get("DOT_WAKE_ACTION") or ACTION)
     body = {
         "event_id": f"dot-wake-{first['seq']}-{last['seq']}",
         "type": "review.requested",
@@ -151,7 +153,7 @@ def build_wake(targets):
         "ref": WAKE_REF,
         "caused_by": first["event_id"],
         "summary": _clip(f"{head}: {listing}", MAX_SUMMARY),
-        "requested_action": _clip(ACTION, MAX_ACTION),
+        "requested_action": _clip(req_action, MAX_ACTION),
         "context_ref": _clip(" ".join(t["event_id"] for t in targets), MAX_CONTEXT),
     }
     # Normally far below the cap; shrink the variable parts if it is ever not.
@@ -195,21 +197,21 @@ def api_publisher(url, token):
 
 # -- one round --
 
-def run(db, state_path, publish=None, now=None, dry_run=False, init_cursor=False):
+def run(db, state_path, publish=None, now=None, dry_run=False, init_cursor=False, action=None):
     """One round. Returns (exit_code, report dict). `publish(body)` is injected for tests."""
     now = now_epoch() if now is None else now
     if dry_run:
-        return _round(db, state_path, publish, now, True, init_cursor)
+        return _round(db, state_path, publish, now, True, init_cursor, action)
     fd = try_lock(state_path)
     if fd is None:
         return 0, {"action": "locked"}
     try:
-        return _round(db, state_path, publish, now, False, init_cursor)
+        return _round(db, state_path, publish, now, False, init_cursor, action)
     finally:
         os.close(fd)  # releases the flock
 
 
-def _round(db, state_path, publish, now, dry_run, init_cursor):
+def _round(db, state_path, publish, now, dry_run, init_cursor, action=None):
     state = load_state(state_path)
 
     if init_cursor or state is None:
@@ -225,7 +227,8 @@ def _round(db, state_path, publish, now, dry_run, init_cursor):
     if dry_run:
         top, targets = scan(db, cursor, now)
         return 0, {"action": "dry_run", "cursor": cursor, "top": top, "daytime": daytime(now),
-                   "pending_batch": pending, "targets": targets, "wake": build_wake(targets) if targets else None}
+                   "pending_batch": pending, "targets": targets,
+                   "wake": build_wake(targets, action=action) if targets else None}
 
     if not daytime(now):
         _, targets = scan(db, cursor, now)
@@ -245,7 +248,7 @@ def _round(db, state_path, publish, now, dry_run, init_cursor):
             return 0, {"action": "rate_limited", "cursor": cursor, "pending": len(targets)}
         # Commit to this exact body before sending: if the publish lands but its answer or the
         # state write below is lost, the next run resends this body, not a rebuilt one.
-        pending = {"body": build_wake(targets), "first_seq": targets[0]["seq"],
+        pending = {"body": build_wake(targets, action=action), "first_seq": targets[0]["seq"],
                    "last_seq": targets[-1]["seq"], "count": len(targets), "created_at": now}
         state["pending"] = pending
         save_state(state_path, state)
@@ -299,6 +302,8 @@ def main(argv=None):
     p.add_argument("--db", required=True)
     p.add_argument("--state", required=True)
     p.add_argument("--api-url", default=DEFAULT_API)
+    p.add_argument("--action", default=None,
+                   help="requested_action text (defaults to DOT_WAKE_ACTION env or generic default)")
     p.add_argument("--dry-run", action="store_true", help="print the targets; no publish, no state change")
     p.add_argument("--init-cursor", action="store_true",
                    help="set the cursor to the current max seq, drop any pending wake, and exit")
@@ -312,7 +317,7 @@ def main(argv=None):
             print(json.dumps({"action": "error", "error": "DOT_WAKE_TOKEN not set"}), file=sys.stderr)
             return 2
     try:
-        code, report = run(a.db, a.state, publish, dry_run=a.dry_run, init_cursor=a.init_cursor)
+        code, report = run(a.db, a.state, publish, dry_run=a.dry_run, init_cursor=a.init_cursor, action=a.action)
     except sqlite3.Error as e:
         # e.g. the API is stopped and its WAL sidecars are gone: the read-only mount cannot recreate them.
         code, report = 1, {"action": "db_unavailable", "error": f"{type(e).__name__}: {e}"}

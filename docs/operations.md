@@ -9,11 +9,11 @@ Public repo: generic code only. Keep host names, credentials, internal URLs, rea
 
 ## Agents
 - One token per agent: `sudo -u agentinfra python3 infra.py token create muse --db /var/lib/agent-infrastructure/infra.db --scopes read,submit,work --kinds research`. Workers then claim as `muse:<worker>`.
-- Heartbeats: `agent-heartbeat@.service` (one instance per monitored service). Prefer probes of the real service: e.g. market-data-factory `--probe-file /var/lib/mdf/health/<source>.json --probe-field last_success --probe-max-age 180` so the heartbeat stops when the collector stops succeeding. Without `--probe-field` only the file mtime is checked, and mdf rewrites its health files on failures too. Health files must be readable by the heartbeat user.
+- Heartbeats: `agent-heartbeat@.service` (one instance per monitored service). Prefer probes of the real service: e.g. a collector's `--probe-file /var/lib/collector/health/<source>.json --probe-field last_success --probe-max-age 180` so the heartbeat stops when the collector stops succeeding. Without `--probe-field` only the file mtime is checked, and collectors may rewrite their health files on failures too. Health files must be readable by the heartbeat user.
 - Workers in Python: `agentinfra.client.run_worker(client, "muse:w1", "research", handle)` renews leases in the background; raise `Retry`/`Fail` to control outcome.
 
 ## Desired state
-- Declare every service that must be running: `infra.py desired set mdf:hyperliquid --host vps1 --kind collector --max-silence 300`. Without this, a service that never starts is invisible (nothing heartbeats, nothing goes stale).
+- Declare every service that must be running: `infra.py desired set collector:source-a --host vps1 --kind collector --max-silence 300`. Without this, a service that never starts is invisible (nothing heartbeats, nothing goes stale).
 - Before planned maintenance, `--state paused`; afterwards `--state active`. Decommission with `--state retired` so a stray old process cannot re-register under the same id.
 - Schema v3 adds the `desired` table; migration is automatic on start.
 
@@ -21,7 +21,7 @@ Public repo: generic code only. Keep host names, credentials, internal URLs, rea
 - Keep existing hub-api/hub-sync/fast lane intact. Inventory its routes, auth, inbox/outbox, retry and dedup semantics; map adapters, run parallel read-only checks, then choose migration with rollback. No automatic dual writes.
 - External monitor must check the VPS from a different failure domain. No remote restart or shell execution implemented.
 - Noogenesis device runtime stays independent; its adapter consumes `/v1/events` (schema 1, `dedup_key`, `seq` cursor) with a read-only token and maps stale/recovered transitions to its own events; respect sensitivity and host egress policy. No cognitive logic here.
-- Market-data-factory retains raw data, archive and quality authority; bot-workspace retains research/strategy; secondbrain retains durable knowledge; botsetup initial bootstrap only. GitHub remains approval/audit authority.
+- External collectors retain raw data, archive and quality authority; private workspaces retain research/strategy; knowledge bases retain durable knowledge; bootstrap repos handle initial host setup only. GitHub remains approval/audit authority.
 
 ## Storage
 - SQLite WAL, `synchronous=FULL`, one write transaction at a time (`BEGIN IMMEDIATE`). Backups: `infra.py backup` (SQLite backup API + integrity check), never copy the live file; `agent-infrastructure-backup.timer` keeps 7 rotating copies — ship them off-host.

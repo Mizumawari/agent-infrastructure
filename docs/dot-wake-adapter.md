@@ -3,7 +3,7 @@
 ext:dot (the external seat reached through the gateway) does not subscribe, so a signal addressed to it wakes nobody. The wake path is split in two so the VPS holds no external credential:
 
 1. **VPS (this repo)** — `agentinfra/dot_wake.py`, run every 30 s by `agent-dot-wake.timer`. It finds new decision signals for ext:dot and publishes **one** `review.requested` to `muse`.
-2. **Muse VM** — Muse's hook reacts to that signal and sends one `[DOT-WAKE]` mail (Gmail trigger). Procedure: `docs/DOT-WAKE-ADAPTER-2026-12-14.md` in bot-workspace.
+2. **Operator host** — the operator's hook reacts to that signal and dispatches one wake notification according to private operator config (`DOT_WAKE_ACTION` env var or `--action`).
 
 ## What one run does
 
@@ -20,7 +20,7 @@ One run = one round, then exit (no resident loop, at most one publish). A run ta
   | `ref` | fixed `dot-wake` (a target's `ref` may be up to 2000 chars and would overflow the 2048-byte cap) |
   | `caused_by` | first target's `event_id` — see note below |
   | `summary` | count + `event_id#seq` list, clipped to 280 |
-  | `requested_action` | `dot起動変換: [DOT-WAKE]メールを1通送る。…` (≤140) |
+  | `requested_action` | generic default, overridden via `DOT_WAKE_ACTION` or `--action` (≤140) |
   | `context_ref` | target `event_id`s, space separated, clipped to 200 |
 
   Size: the API refuses a body over 2048 bytes as serialized by `json.dumps` (non-ASCII escaped, 6 bytes per Japanese char) with 413. With the fixed `ref` and the clips above the worst case (ids of 100 chars, any number of targets) is ~1 KB. `build_wake` still measures the body the same way and, above 1920 bytes, shrinks `context_ref`/`summary`, then drops them and `caused_by`.
