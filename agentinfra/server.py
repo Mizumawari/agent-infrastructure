@@ -175,11 +175,12 @@ class Handler(BaseHTTPRequestHandler):
         except KeyError as e:
             # Missing body fields are client errors; lookups raise KeyError("not found").
             status = self.reply(404, {"error": "not found"}) if e.args == ("not found",) else self.reply(400, {"error": "invalid request"})
-        except (ValueError, TypeError, OverflowError):
+        except (ValueError, TypeError, OverflowError, UnicodeDecodeError, RecursionError):
             status = self.reply(400, {"error": "invalid request"})
         except sqlite3.Error:
             status = self.reply(503, {"error": "database unavailable"})
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
+            print(json.dumps({"internal_error": type(e).__name__, "route": route}), file=sys.stderr, flush=True)
             status = self.reply(500, {"error": "internal error"})
         finally:
             self.server.slots.release()
@@ -197,7 +198,7 @@ def sweeper(store, stop, every, retention_days):
     while not stop.wait(every):
         try:
             r = store.sweep()
-            if r["stale"] or r["expired"]:
+            if r["stale"] or r["expired"] or r.get("missing"):
                 print(json.dumps({"sweep": r}), file=sys.stderr, flush=True)
             if retention_days and time.time() - last_prune > 3600:
                 last_prune = time.time()

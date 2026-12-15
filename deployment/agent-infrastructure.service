@@ -8,6 +8,8 @@ User=agentinfra
 Group=agentinfra
 WorkingDirectory=/opt/agent-infrastructure
 StateDirectory=agent-infrastructure
+StateDirectoryMode=0700
+UMask=0077
 EnvironmentFile=/etc/agent-infrastructure.env
 # Add --retention-days 30 once a retention/export policy is agreed.
 ExecStart=/usr/bin/python3 /opt/agent-infrastructure/infra.py serve --db /var/lib/agent-infrastructure/infra.db

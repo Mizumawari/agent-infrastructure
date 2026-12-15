@@ -6,9 +6,11 @@ but are not a multi-tenant security boundary. Store references, not secrets.
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import sqlite3
+import tempfile
 import time
 from collections import namedtuple
 from contextlib import contextmanager
@@ -795,16 +797,21 @@ class Store:
         """Online, consistent copy via the SQLite backup API, then integrity check."""
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_name(dest.name + ".tmp")
-        tmp.unlink(missing_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+        os.close(fd)
+        tmp = Path(tmp_name)
         src, dst = sqlite3.connect(self.path), sqlite3.connect(tmp)
         try:
             src.backup(dst)
             if dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise RuntimeError("backup integrity check failed")
-        finally:
+        except BaseException:
             dst.close()
             src.close()
+            tmp.unlink(missing_ok=True)
+            raise
+        dst.close()
+        src.close()
         tmp.replace(dest)
         return {"path": str(dest), "bytes": dest.stat().st_size}
 
