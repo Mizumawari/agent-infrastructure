@@ -27,7 +27,7 @@ python3 -m unittest discover -s tests -v
 
 API defaults to 127.0.0.1:8765. All calls require a bearer token. Use SSH tunnel or authenticated TLS proxy on a private network. Never expose plain HTTP publicly. One trusted operator group; per-agent tokens restrict scopes, identities and job kinds but are not a security boundary between hostile tenants. Only store non-secret references, not credentials or sensitive payloads.
 
-See docs/api.md, docs/operations.md, and docs/findings-2026-12-12.md (current findings). Existing hubs remain authoritative until migration is tested. No remote command execution, automatic restart of remote hosts, model calls, or orders.
+See docs/api.md, docs/operations.md, docs/efficiency-and-hardening.md, and docs/findings-2026-12-12.md (current findings). Existing hubs remain authoritative until migration is tested. No remote command execution, automatic restart of remote hosts, model calls, or orders.
 
 ## Worker decisions when a dependency is pending
 
