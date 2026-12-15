@@ -488,6 +488,30 @@ class SignalsHTTP(unittest.TestCase):
             f.write_text(json.dumps({"dot": dict(base, signals={"publish": True, "subscribe": False})}))
             self.assertTrue(load_clients(f))
 
+    def test_access_jwt_requires_numeric_unexpired_exp(self):
+        import base64
+        from agentinfra.gateway import Handler
+
+        def make_jwt(claims):
+            h = base64.urlsafe_b64encode(b'{"alg":"RS256"}').rstrip(b"=").decode()
+            p = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
+            return f"{h}.{p}.sig"
+
+        class DummyServer:
+            require_access = True
+            access_aud = ""
+
+        class DummyHandler:
+            server = DummyServer()
+            def __init__(self, jwt):
+                self.headers = {"Cf-Access-Jwt-Assertion": jwt}
+
+        self.assertFalse(Handler._access_ok(DummyHandler(make_jwt({"sub": "u"}))))
+        self.assertFalse(Handler._access_ok(DummyHandler(make_jwt({"exp": "9999999999"}))))
+        self.assertFalse(Handler._access_ok(DummyHandler(make_jwt({"exp": True}))))
+        self.assertFalse(Handler._access_ok(DummyHandler(make_jwt({"exp": 1}))))
+        self.assertTrue(Handler._access_ok(DummyHandler(make_jwt({"exp": time.time() + 300}))))
+
 
 if __name__ == "__main__":
     unittest.main()

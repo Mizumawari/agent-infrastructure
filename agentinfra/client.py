@@ -256,8 +256,8 @@ def run_worker(client, worker, kind, handle, lease_seconds=300, idle_seconds=5, 
             continue
         try:
             client.finish(job["id"], worker, job["lease"], status, str(result)[:2000] or status)
-        except APIError as e:
-            log(f"finish rejected for {job['id']}: {e}")
+        except (APIError, OSError) as e:
+            log(f"finish failed for {job['id']}: {e}")
     return done
 
 
@@ -291,7 +291,7 @@ def probe_file(path, max_age, field=None):
     """Fresh if the file is recent.
 
     Without `field` the file mtime is used. Many health files (e.g.
-    market-data-factory's) are rewritten on *every* attempt, including
+    a collector's) are rewritten on *every* attempt, including
     failures, so mtime only proves the writer is alive. With `field` (e.g.
     "last_success") the JSON value — ISO 8601 or Unix seconds — must be
     within max_age instead, which proves recent success.
@@ -311,9 +311,13 @@ def probe_file(path, max_age, field=None):
 
 
 def probe_url(url, timeout=5):
-    """Healthy if a local endpoint answers 2xx."""
+    """Healthy if an HTTP(S) endpoint answers 2xx without redirecting."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return False, "invalid scheme"
+    opener = urllib.request.build_opener(_NoRedirect())
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with opener.open(url, timeout=timeout) as r:
             return 200 <= r.status < 300, f"HTTP {r.status}"
     except (urllib.error.URLError, OSError) as e:
         return False, type(e).__name__

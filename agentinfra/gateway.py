@@ -281,7 +281,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.access_aud not in auds:
                 return False
         exp = claims.get("exp")
-        return not (type(exp) in (int, float) and exp < time.time())
+        return type(exp) in (int, float) and exp >= time.time()
 
     def do_GET(self):
         if not self.server.slots.acquire(blocking=False):

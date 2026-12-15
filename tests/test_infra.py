@@ -733,3 +733,33 @@ class SignalTests(unittest.TestCase):
         c.signals(wait=25)
         c.signals(wait=0)
         self.assertEqual(seen, [35, 10])
+
+    def test_probe_url_rejects_non_http_schemes(self):
+        from agentinfra.client import probe_url
+        ok, msg = probe_url("file:///etc/passwd")
+        self.assertFalse(ok)
+        self.assertEqual(msg, "invalid scheme")
+        ok2, msg2 = probe_url("ftp://127.0.0.1/test")
+        self.assertFalse(ok2)
+        self.assertEqual(msg2, "invalid scheme")
+
+    def test_run_worker_survives_oserror_on_finish(self):
+        from agentinfra.client import run_worker
+
+        class FlakyClient:
+            def __init__(self):
+                self.claimed = False
+            def claim(self, worker, kind=None, lease=60, wait=0):
+                if self.claimed:
+                    return None
+                self.claimed = True
+                return {"id": "j1", "kind": "demo", "lease": "l1", "payload": {}}
+            def renew(self, jid, worker, lease, extend=60):
+                return {}
+            def finish(self, jid, worker, lease, status, result):
+                raise OSError("transient disconnect")
+
+        logs = []
+        done = run_worker(FlakyClient(), "w1", "demo", lambda job: "ok", max_jobs=1, log=logs.append)
+        self.assertEqual(done, 1)
+        self.assertTrue(any("finish failed" in m for m in logs))
