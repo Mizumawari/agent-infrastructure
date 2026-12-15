@@ -591,6 +591,21 @@ class SignalTests(unittest.TestCase):
         self.dot.publish("c3", "note.posted", "r", to="muse")
         self.assertEqual([x["event_id"] for x in self.s.signals({}, sub)["signals"]], ["c3"])
 
+    def test_cursors_last_seq_survives_pruning(self):
+        # After the newest signals expire, last_seq must still match what ack()
+        # clamps to, or a patrol would read an existing cursor as "nothing pending".
+        sub = Principal("muse", frozenset({"subscribe"}), None)
+        dot = Principal("dot", frozenset({"signal"}), None)
+        with patch(T, return_value=1000):
+            self.s.publish({"event_id": "p1", "type": "note.posted", "to": "muse", "ref": "r"}, dot)
+            self.s.publish({"event_id": "p2", "type": "note.posted", "to": "muse", "ref": "r"}, dot)
+            self.s.ack({"seq": 2}, sub)
+        with patch(T, return_value=1000 + 86400 * 40):
+            self.assertEqual(self.s.prune(30)["signals"], 2)
+            out = self.s.cursors(sub)
+        self.assertEqual(out["last_seq"], 2)
+        self.assertEqual([(c["consumer"], c["seq"]) for c in out["cursors"]], [("muse", 2)])
+
     def test_long_poll_timeout_and_wakeup(self):
         t0 = time.monotonic()
         r = self.muse.signals(after=0, wait=1)

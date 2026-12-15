@@ -716,9 +716,7 @@ class Store:
             # cursor never moves backwards), silently skipping deliveries.
             # sqlite_sequence is the AUTOINCREMENT high-water mark: it survives
             # pruning of the latest signal and its id record.
-            top = db.execute("SELECT MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name='signals'),0),"
-                             "COALESCE((SELECT MAX(seq) FROM signals),0),"
-                             "COALESCE((SELECT MAX(seq) FROM signal_ids),0))").fetchone()[0]
+            top = self._last_issued_seq(db)
             seq = min(seq, top)
             # MIN(...,top) also repairs an oversized cursor stored before clamping existed.
             db.execute("""INSERT INTO signal_cursors(consumer,seq,updated) VALUES(?,?,?)
@@ -726,6 +724,13 @@ class Store:
                        (consumer, seq, time.time(), top))
             cur = db.execute("SELECT seq FROM signal_cursors WHERE consumer=?", (consumer,)).fetchone()[0]
         return {"consumer": consumer, "seq": cur}
+
+    @staticmethod
+    def _last_issued_seq(db):
+        """Highest signal seq ever issued, surviving pruning of the newest rows."""
+        return db.execute("SELECT MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name='signals'),0),"
+                          "COALESCE((SELECT MAX(seq) FROM signals),0),"
+                          "COALESCE((SELECT MAX(seq) FROM signal_ids),0))").fetchone()[0]
 
     def cursors(self, p=ADMIN):
         """Ack cursors for every consumer (coordination metadata only).
@@ -738,7 +743,9 @@ class Store:
         require(p, "subscribe")
         with self.tx(write=False) as db:
             rows = db.execute("SELECT consumer,seq,updated FROM signal_cursors ORDER BY consumer").fetchall()
-            last = db.execute("SELECT COALESCE(MAX(seq),0) FROM signals").fetchone()[0]
+            # Same high-water mark as ack(): pruning the newest signals must not
+            # make last_seq drop below a cursor and hide an un-acked backlog.
+            last = self._last_issued_seq(db)
         return {"last_seq": last,
                 "cursors": [{"consumer": r["consumer"], "seq": r["seq"], "updated": r["updated"]} for r in rows]}
 
