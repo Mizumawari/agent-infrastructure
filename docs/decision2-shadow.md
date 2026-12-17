@@ -70,7 +70,7 @@
 
 ## 次の段取り
 
-1. 本人がキー置き直し＋Tier 表示共有（上記）。
-2. 合成≤5件の実接続試験（status / latency / tokens、Tier は応答・制限表示から判定）。
+1. 本人が Prepay 残高を補充するか Postpay 連携へ切り替えるか判断（課金ゲート）。
+2. 合成≤5件の実接続試験（status / latency / tokens）。
 3. shadow サービス化（jev-shadow 同型の席トークン・上限・監査、送信は合成のみから）。
 4. PL-JEV-01 で Jev と同条件比較（Brier・誤判定相関・Anti-Convergence の固定予算対ランダム）。

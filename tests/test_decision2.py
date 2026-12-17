@@ -23,6 +23,24 @@ class Decision2Test(unittest.TestCase):
         self.assertEqual(
             decision2.evaluate(TEXT, {"q": {"type": "bogus"}})["status"], "blocked")
 
+    def test_criteria_shapes(self):
+        # Official Decisions API: choice criteria is a map, score is an array.
+        bad_choice = {"q": {"type": "choice", "instructions": "x",
+                            "options": ["a", "b"]}}
+        self.assertEqual(decision2.evaluate(TEXT, bad_choice)["status"], "blocked")
+        bad_score = {"q": {"type": "score", "instructions": "x",
+                           "levels": ["low", "high"]}}
+        self.assertEqual(decision2.evaluate(TEXT, bad_score)["status"], "blocked")
+        ok = {"c": {"type": "choice", "instructions": "x",
+                    "criteria": {"a": "A", "b": "B"}},
+              "s": {"type": "score", "instructions": "x",
+                    "criteria": ["low", "high"]}}
+        self.assertEqual(decision2.evaluate(TEXT, ok)["status"], "dry_run")
+        for bad_id in ("", " a", "a ", "a\tb"):
+            bad = {"q": {"type": "choice", "instructions": "x",
+                         "criteria": {bad_id: "A", "b": "B"}}}
+            self.assertEqual(decision2.evaluate(TEXT, bad)["status"], "blocked")
+
     def test_missing_and_unusable_key(self):
         self.assertEqual(
             decision2.evaluate(TEXT, Q, send=True, env={})["status"], "missing_key")

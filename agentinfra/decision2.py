@@ -69,10 +69,27 @@ def validate_request(text, questions):
             return f"question {qid} instructions invalid"
         if _SECRET_RE.search(instr):
             return f"question {qid} tripped secret check"
-        if qtype in ("choice", "score"):
-            options = q.get("options") or q.get("criteria") or q.get("levels")
-            if options is not None and not (2 <= len(options) <= 255):
-                return f"question {qid} options must be 2-255"
+        if qtype == "choice":
+            # Official shape: criteria is a map of option id -> description.
+            criteria = q.get("criteria")
+            if not isinstance(criteria, dict) or not (2 <= len(criteria) <= 255):
+                return f"question {qid} criteria must be a map of 2-255 options"
+            if not all(isinstance(k, str) and isinstance(v, str)
+                       for k, v in criteria.items()):
+                return f"question {qid} criteria keys/values must be strings"
+            # Official API prohibits empty option ids, control characters,
+            # and leading/trailing whitespace in ids.
+            if not all(k and k == k.strip()
+                       and not any(ord(c) < 32 or ord(c) == 127 for c in k)
+                       for k in criteria):
+                return f"question {qid} criteria ids invalid"
+        elif qtype == "score":
+            # Official shape: criteria is an ordered array of level descriptions.
+            criteria = q.get("criteria")
+            if not isinstance(criteria, list) or not (2 <= len(criteria) <= 255):
+                return f"question {qid} criteria must be an array of 2-255 levels"
+            if not all(isinstance(v, str) and v for v in criteria):
+                return f"question {qid} criteria levels must be non-empty strings"
     return None
 
 
