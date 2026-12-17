@@ -10,6 +10,7 @@ import unittest
 import urllib.error
 from unittest import mock
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 
 from agentinfra.gateway import (MAX_BYTES, Gateway, Handler, access_claims, authenticate, load_clients, main, read_export,
@@ -346,8 +347,9 @@ class SignalsHTTP(unittest.TestCase):
         return spy.start()
 
     def cursor(self, seat):
-        row = sqlite3.connect(self.store.path).execute(
-            "SELECT seq FROM signal_cursors WHERE consumer=?", (seat,)).fetchone()
+        with closing(sqlite3.connect(self.store.path)) as db:
+            row = db.execute(
+                "SELECT seq FROM signal_cursors WHERE consumer=?", (seat,)).fetchone()
         return row and row[0]
 
     def test_inbox_consumer_via_gateway(self):

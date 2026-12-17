@@ -43,12 +43,12 @@ class DotWakeTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.db = str(Path(self.tmp.name) / "infra.db")
         self.state = str(Path(self.tmp.name) / "state.json")
-        with sqlite3.connect(self.db) as c:
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
             c.executescript(SCHEMA)
 
     def add(self, event_id, type="review.requested", sender="muse", to=("ext:dot",), expires=DAY + 86400, ref="repo:x#1"):
         """`to`: tuple of targets, or None for an omitted recipient."""
-        with sqlite3.connect(self.db) as c:
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
             cur = c.execute("INSERT INTO signals(event_id,type,sender,recipient,ref,expires_at) VALUES(?,?,?,?,?,?)",
                             (event_id, type, sender, None if to is None else ",".join(to), ref, expires))
             c.executemany("INSERT INTO signal_targets(seq,target) VALUES(?,?)", [(cur.lastrowid, t) for t in to or ()])
