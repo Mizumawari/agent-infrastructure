@@ -76,6 +76,38 @@ class Decision2Test(unittest.TestCase):
                                env={"GEMINI_API_KEY": "k"}, transport=http_err)
         self.assertEqual((r["status"], r["code"]), ("http_error", 429))
 
+    def test_sanitize_rejects_unknown_choice_and_nonfinite_score(self):
+        q_choice = {"c": {"type": "choice", "instructions": "x",
+                          "criteria": {"a": "A", "b": "B"}}}
+        r_bad = decision2.evaluate(
+            TEXT, q_choice, send=True, env={"GEMINI_API_KEY": "k"},
+            transport=lambda *_: (200, {"answers": {"c": {
+                "type": "choice", "choice": "z", "confidence": 0.8}}}))
+        self.assertEqual(r_bad["status"], "invalid_response")
+
+        r_ok = decision2.evaluate(
+            TEXT, q_choice, send=True, env={"GEMINI_API_KEY": "k"},
+            transport=lambda *_: (200, {"answers": {"c": {
+                "type": "choice", "choice": "a", "confidence": 0.8}}}))
+        self.assertEqual(r_ok["status"], "ok")
+        self.assertEqual(r_ok["answers"]["c"]["choice"], "a")
+
+        q_score = {"s": {"type": "score", "instructions": "x",
+                         "criteria": ["low", "high"]}}
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            r_nan = decision2.evaluate(
+                TEXT, q_score, send=True, env={"GEMINI_API_KEY": "k"},
+                transport=lambda *_, v=bad_val: (200, {"answers": {"s": {
+                    "type": "score", "score": v, "confidence": 0.8}}}))
+            self.assertEqual(r_nan["status"], "invalid_response")
+
+        r_score_ok = decision2.evaluate(
+            TEXT, q_score, send=True, env={"GEMINI_API_KEY": "k"},
+            transport=lambda *_: (200, {"answers": {"s": {
+                "type": "score", "score": 0.75, "confidence": 0.9}}}))
+        self.assertEqual(r_score_ok["status"], "ok")
+        self.assertEqual(r_score_ok["answers"]["s"]["score"], 0.75)
+
 
 if __name__ == "__main__":
     unittest.main()

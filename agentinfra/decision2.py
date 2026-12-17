@@ -3,8 +3,8 @@
 First artifact for the provider-abstraction layer above jev-shadow: a bounded
 client for the Google Decisions API (model ``gemini-decision-2``) mirroring the
 jev-shadow controls (excerpt limits, secret tripwire, explicit response schema,
-no retries). It is not wired into a service yet; deployment as a shadow
-provider waits on API-key placement and tier/budget confirmation.
+no retries). Wired into ``agentinfra/decision2_shadow.py`` as a loopback shadow
+service (send-disabled by default).
 
 Official shape (https://aistudio.google.com/docs/decisions-api):
   POST https://generativelanguage.googleapis.com/v1beta/decisions
@@ -14,6 +14,7 @@ Official shape (https://aistudio.google.com/docs/decisions-api):
 The key is read from the environment only and never logged or returned.
 """
 import json
+import math
 import os
 import re
 import time
@@ -26,6 +27,7 @@ KEY_ENV = "GEMINI_API_KEY"
 MAX_INPUT_CHARS = 4000        # same excerpt bound as jev-shadow (design choice)
 MAX_QUESTIONS = 1000          # official per-request cap
 MAX_INSTRUCTIONS_CHARS = 1000
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # guard against oversized upstream bodies
 TIMEOUT_S = 30
 
 _SECRET_RE = re.compile(
@@ -115,14 +117,14 @@ def _sanitize_answers(raw, questions):
             out[qid] = {"type": "noul", "noul": float(p)}
         elif qtype == "choice":
             choice, conf = ans.get("choice"), ans.get("confidence")
-            if not isinstance(choice, str) or type(conf) not in (int, float) \
-                    or not 0 <= conf <= 1:
+            if not isinstance(choice, str) or choice not in questions[qid]["criteria"] \
+                    or type(conf) not in (int, float) or not 0 <= conf <= 1:
                 return None
             out[qid] = {"type": "choice", "choice": choice, "confidence": float(conf)}
         else:  # score
             score, conf = ans.get("score"), ans.get("confidence")
-            if type(score) not in (int, float) or type(conf) not in (int, float) \
-                    or not 0 <= conf <= 1:
+            if type(score) not in (int, float) or not math.isfinite(score) \
+                    or type(conf) not in (int, float) or not 0 <= conf <= 1:
                 return None
             out[qid] = {"type": "score", "score": float(score), "confidence": float(conf)}
     return out
@@ -134,7 +136,10 @@ def _default_transport(payload, key, timeout):
         headers={"Content-Type": "application/json", "x-goog-api-key": key},
         method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.status, json.loads(resp.read())
+        raw = resp.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError("response body exceeds limit")
+        return resp.status, json.loads(raw)
 
 
 def evaluate(text, questions, *, send=False, env=None, transport=None, clock=time.time):
