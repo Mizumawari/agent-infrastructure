@@ -488,9 +488,11 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size), parse_constant=_no_constants)
             if not isinstance(body, dict):
                 raise ValueError("object expected")
-            data = json.dumps(body, allow_nan=False).encode()
+            data = json.dumps(body, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
         except (ValueError, UnicodeDecodeError, RecursionError):
             return self.respond(400, {"error": "invalid_request"}, name, "jev")
+        if len(data) > JEV_MAX_BODY:  # re-encoded size is what upstream checks
+            return self.respond(413, {"error": "too_large"}, name, "jev")
         # Headers are built here from scratch: a client-sent X-Jev-Seat never reaches upstream.
         req = urllib.request.Request(self.server.jev_url + "/v1/jev/evaluate", data=data, method="POST", headers={
             "Authorization": "Bearer " + self.server.jev_token, "X-Jev-Seat": SIGNAL_SEAT + name,
@@ -507,6 +509,10 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             out = None
         if code == 200 and isinstance(out, dict):
+            # A seat other than ours means JEV_GATEWAY_TOKEN is an ordinary seat token, not
+            # the act-as token: refuse rather than return another seat's attribution.
+            if out.get("seat") != SIGNAL_SEAT + name:
+                return self.respond(503, {"error": "jev_unavailable"}, name, "jev")
             return self.respond(200, out, name, "jev")
         if code in (413, 429) and isinstance(out, dict) and isinstance(out.get("error"), str):
             return self.respond(code, {"error": out["error"][:200]}, name, "jev")

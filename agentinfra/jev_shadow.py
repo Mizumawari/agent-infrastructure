@@ -15,8 +15,11 @@ See docs/jev-shadow.md.
 import argparse
 import asyncio
 import hashlib
+import errno
+import fcntl
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -35,19 +38,44 @@ except Exception:  # noqa: BLE001 - any import-time failure degrades to transpor
     _jev_evaluate = None
 
 DEFAULT_PORT = 8767
-DEFAULT_TOKENS = "/var/lib/agent-infrastructure/jev-tokens.json"
-DEFAULT_AUDIT = "/var/lib/agent-infrastructure/jev-audit.jsonl"
+DEFAULT_TOKENS = "/var/lib/jev-shadow/jev-tokens.json"
+DEFAULT_AUDIT = "/var/lib/jev-shadow/jev-audit.jsonl"
+DEFAULT_AUDIT_MAX_BYTES = 10 * 1024 * 1024  # rotate to .1 (then .2) beyond this
+AUDIT_GENERATIONS = 2
+REJECT_AUDIT_PER_MIN = 5   # rejection records (413/429/invalid_request) per seat per minute; rest counted
+WARN_INTERVAL = 60         # seconds between stderr warnings about audit write failures
+MAX_CONNECTIONS = 16       # connections in the request-read phase (before handler admission)
 MAX_BODY = 16 * 1024
 DEFAULT_RPM = 10
 DEFAULT_DAILY_CAP = 200
 MAX_CONCURRENCY = 4
 SCOPE = "jev"
 SEAT = re.compile(r"[a-z][a-z0-9:_-]{0,63}")
+# "ext:" is reserved for seats the gateway acts as; direct tokens may not use it.
+RESERVED_PREFIX = "ext:"
 # Seats a gateway token may act as: ext:<gateway client name> (gateway NAME rule).
 EXT_SEAT = re.compile(r"ext:[a-z][a-z0-9-]{0,63}")
 SEAT_HEADER = "X-Jev-Seat"
 REF_MAX = 200
 KEY_ENV = "TYPESAFE_API_KEY"
+
+# Evaluator output schema (jev_runtime.agent_shadow, model jev-1.16.0). Anything else is
+# dropped; a mismatch becomes status=invalid_response with no answers.
+STATUSES = frozenset({"dry_run", "missing_key", "ok", "blocked", "http_error", "timeout",
+                      "transport_error", "transport_config_error", "invalid_response"})
+MODEL_RE = re.compile(r"[a-z0-9][a-z0-9.-]{0,31}")
+CHOICES = {
+    "kind": frozenset({"proposal", "implementation", "result", "correction", "other"}),
+    "role": frozenset({"review", "build", "research", "coordinate", "none"}),
+}
+ANSWER_SHAPES = {  # name -> {field: validator}
+    "kind": {"choice": "kind", "confidence": 1},
+    "role": {"choice": "role", "confidence": 1},
+    "review": {"noul": 1},
+    "evidence": {"score": 2, "confidence": 1},
+    "duplicate": {"noul": 1},
+}
+REQUIRED_ANSWERS = frozenset({"kind", "role", "review", "evidence"})
 
 
 # ---------------------------------------------------------------- tokens
@@ -62,7 +90,7 @@ def load_tokens(path):
         raise ValueError("invalid token file")
     seen = set()
     for seat, cfg in data.items():
-        if (not SEAT.fullmatch(seat) or not isinstance(cfg, dict) or cfg.get("scope") != SCOPE
+        if (not SEAT.fullmatch(seat) or seat.startswith(RESERVED_PREFIX) or not isinstance(cfg, dict) or cfg.get("scope") != SCOPE
                 or not isinstance(cfg.get("sha256"), str) or not re.fullmatch("[0-9a-f]{64}", cfg["sha256"])
                 or cfg["sha256"] in seen or type(cfg.get("gateway", False)) is not bool):
             raise ValueError("invalid token entry")
@@ -88,27 +116,55 @@ def write_tokens(path, data):
         raise
 
 
+class _FileLock:
+    """Exclusive flock on a stable sidecar file (<tokens>.lock) around read-modify-write.
+    The token file itself is replaced atomically, so it cannot carry the lock."""
+
+    def __init__(self, path):
+        self.path = Path(str(path) + ".lock")
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(self.fd)
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+
+
 def create_token(path, seat, gateway=False):
     if not SEAT.fullmatch(seat):
         raise ValueError("invalid seat name")
-    data = load_tokens(path)
-    if seat in data:
-        raise ValueError("seat already has a token; revoke it first")
-    token = "jev_" + secrets.token_urlsafe(32)
-    entry = {"sha256": hashlib.sha256(token.encode()).hexdigest(), "scope": SCOPE}
-    if gateway:
-        entry["gateway"] = True
-    data[seat] = entry
-    write_tokens(path, data)
+    if seat.startswith(RESERVED_PREFIX):
+        raise ValueError("seat prefix ext: is reserved for gateway-delegated seats")
+    with _FileLock(path):
+        data = load_tokens(path)
+        if seat in data:
+            raise ValueError("seat already has a token; revoke it first")
+        token = "jev_" + secrets.token_urlsafe(32)
+        entry = {"sha256": hashlib.sha256(token.encode()).hexdigest(), "scope": SCOPE}
+        if gateway:
+            entry["gateway"] = True
+        data[seat] = entry
+        write_tokens(path, data)
     return token
 
 
 def revoke_token(path, seat):
-    data = load_tokens(path)
-    if seat not in data:
-        return False
-    del data[seat]
-    write_tokens(path, data)
+    with _FileLock(path):
+        data = load_tokens(path)
+        if seat not in data:
+            return False
+        del data[seat]
+        write_tokens(path, data)
     return True
 
 
@@ -155,6 +211,99 @@ class Limits:
             return None
 
 
+class RejectAudit:
+    """Bounds rejection records per seat per minute; suppressed ones are counted and
+    reported on the next record that is written for that seat."""
+
+    def __init__(self, per_min=REJECT_AUDIT_PER_MIN, clock=time.time):
+        self.per_min, self.clock = per_min, clock
+        self.state = {}  # seat -> [minute, written, suppressed]
+        self.lock = threading.Lock()
+
+    def admit(self, seat):
+        """Return (write?, suppressed_so_far)."""
+        minute = int(self.clock() // 60)
+        with self.lock:
+            st = self.state.get(seat)
+            if st is None or st[0] != minute:
+                st = self.state[seat] = [minute, 0, st[2] if st else 0]
+            if st[1] >= self.per_min:
+                st[2] += 1
+                return False, 0
+            st[1] += 1
+            suppressed, st[2] = st[2], 0
+            if len(self.state) > 1024:
+                self.state = {k: v for k, v in self.state.items() if v[0] == minute or v[2]}
+            return True, suppressed
+
+
+# ---------------------------------------------------------------- evaluator output
+
+def _num(value, maximum=None):
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise ValueError
+    if maximum is not None and value > maximum:
+        raise ValueError
+    return value
+
+
+def _answers(raw):
+    if not isinstance(raw, dict) or not REQUIRED_ANSWERS <= set(raw) <= set(ANSWER_SHAPES):
+        raise ValueError
+    out = {}
+    for name, answer in raw.items():
+        shape = ANSWER_SHAPES[name]
+        if not isinstance(answer, dict) or set(answer) != set(shape):
+            raise ValueError
+        clean = {}
+        for field, rule in shape.items():
+            value = answer[field]
+            if field == "choice":
+                if not isinstance(value, str) or value not in CHOICES[rule]:
+                    raise ValueError
+                clean[field] = value
+            else:
+                clean[field] = _num(value, rule)
+        out[name] = clean
+    return out
+
+
+def sanitize_result(result):
+    """Validate evaluator output against the explicit schema and return only known fields.
+    Raises ValueError on any mismatch (caller maps it to invalid_response)."""
+    if not isinstance(result, dict) or result.get("mode") != "shadow" or result.get("schema") != 1:
+        raise ValueError
+    status = result.get("status")
+    if status not in STATUSES:
+        raise ValueError
+    out = {"mode": "shadow", "schema": 1, "status": status}
+    model = result.get("model")
+    if model is not None:
+        if not isinstance(model, str) or not MODEL_RE.fullmatch(model):
+            raise ValueError
+        out["model"] = model
+    if status == "ok":
+        out["answers"] = _answers(result.get("answers"))
+    elif result.get("answers") is not None:
+        raise ValueError
+    if status == "dry_run" and result.get("questions") is not None:
+        q = result["questions"]
+        if not isinstance(q, list) or not all(isinstance(x, str) and x in ANSWER_SHAPES for x in q):
+            raise ValueError
+        out["questions"] = list(q)
+    if result.get("input_tokens") is not None:
+        if type(result["input_tokens"]) is not int or result["input_tokens"] < 0:
+            raise ValueError
+        out["input_tokens"] = result["input_tokens"]
+    if result.get("latency_ms") is not None:
+        out["latency_ms"] = _num(result["latency_ms"])
+    if result.get("code") is not None:
+        if type(result["code"]) is not int:
+            raise ValueError
+        out["code"] = result["code"]
+    return out
+
+
 # ---------------------------------------------------------------- server
 
 def _no_constants(x):
@@ -169,46 +318,92 @@ class JevShadow(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address, tokens_path, audit_path, *, evaluate=None, send_enabled=False,
-                 rpm=DEFAULT_RPM, daily_cap=DEFAULT_DAILY_CAP, clock=time.time):
+                 rpm=DEFAULT_RPM, daily_cap=DEFAULT_DAILY_CAP, clock=time.time,
+                 audit_max_bytes=DEFAULT_AUDIT_MAX_BYTES, max_connections=MAX_CONNECTIONS):
         super().__init__(address, Handler)
         self.tokens_path, self.audit_path = tokens_path, audit_path
         self.evaluate = evaluate or _jev_evaluate or _unavailable
         self.send_enabled = bool(send_enabled)
         self.limits = Limits(rpm, daily_cap, clock)
+        self.rejects = RejectAudit(clock=clock)
         self.slots = threading.BoundedSemaphore(MAX_CONCURRENCY)
+        # Cap connections still in the request-read phase (before do_POST admission), so
+        # slow-trickling clients cannot spawn unbounded handler threads (gateway pattern).
+        self.connections = threading.BoundedSemaphore(max_connections)
         self.audit_lock = threading.Lock()
-        self._tokens, self._tokens_sig = {}, None
+        self.audit_max_bytes = audit_max_bytes
+        self._warned_at = None
+        self.tokens_lock = threading.Lock()
+        self._token_snapshot = (None, {})  # (sig, tokens), always replaced as one tuple
+
+    def process_request(self, request, client_address):
+        if not self.connections.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connections.release()
 
     def tokens(self):
-        """Token file re-read on change (mtime/size), so create/revoke need no restart.
-        An unreadable or invalid file authenticates nobody (fail closed)."""
-        try:
-            st = os.stat(self.tokens_path)
-            sig = (st.st_mtime_ns, st.st_size, st.st_ino)
-        except FileNotFoundError:
-            return {}
-        except OSError:
-            return {}
-        if sig != self._tokens_sig:
+        """Token file re-read on change (mtime/size/inode), so create/revoke need no restart.
+        stat, load and publish run under one lock and the (sig, tokens) pair is swapped as a
+        single snapshot. An unreadable or invalid file authenticates nobody (fail closed)."""
+        with self.tokens_lock:
             try:
-                self._tokens = load_tokens(self.tokens_path)
-            except (OSError, ValueError):
-                self._tokens = {}
-            self._tokens_sig = sig
-        return self._tokens
+                st = os.stat(self.tokens_path)
+                sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+            except OSError:
+                self._token_snapshot = (None, {})
+                return {}
+            if sig != self._token_snapshot[0]:
+                try:
+                    tokens = load_tokens(self.tokens_path)
+                except (OSError, ValueError):
+                    tokens = {}
+                self._token_snapshot = (sig, tokens)
+            return self._token_snapshot[1]
+
+    def _warn(self, exc):
+        now = time.monotonic()
+        if self._warned_at is None or now - self._warned_at >= WARN_INTERVAL:
+            self._warned_at = now
+            name = errno.errorcode.get(getattr(exc, "errno", None) or 0, type(exc).__name__)
+            print(f"jev-shadow: audit write failed ({name})", file=sys.stderr, flush=True)
+
+    def _rotate(self):
+        base = str(self.audit_path)
+        for i in range(AUDIT_GENERATIONS, 1, -1):
+            if os.path.exists(f"{base}.{i - 1}"):
+                os.replace(f"{base}.{i - 1}", f"{base}.{i}")
+        os.replace(base, base + ".1")
 
     def audit(self, record):
-        """Append one JSON line. Never contains text, previous, tokens or keys. Never raises."""
-        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        """Append one JSON line, rotating past audit_max_bytes. Never contains text,
+        previous, tokens, keys or raw ref. Never raises; failures warn on stderr (no content)."""
+        data = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
         try:
             with self.audit_lock:
+                try:
+                    size = os.stat(self.audit_path).st_size
+                except FileNotFoundError:
+                    size = 0
+                if size and size + len(data) > self.audit_max_bytes:
+                    self._rotate()
                 fd = os.open(self.audit_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
                 try:
-                    os.write(fd, line.encode())
+                    os.write(fd, data)
                 finally:
                     os.close(fd)
-        except OSError:
-            pass
+        except OSError as e:
+            self._warn(e)
 
 
 def key_present():
@@ -286,14 +481,20 @@ class Handler(BaseHTTPRequestHandler):
             return
         srv = self.server
         rec = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-               "seat": seat, "ref": None, "text_sha256": None}
+               "seat": seat, "ref_sha256": None, "text_sha256": None}
 
-        def reply(code, payload):
+        def reply(code, payload, evaluated=False):
             rec["status"] = payload.get("status") or payload.get("error")
-            for k in ("latency_ms", "input_tokens", "answers"):
+            for k in ("latency_ms", "input_tokens", "answers", "code"):
                 if payload.get(k) is not None:
                     rec[k] = payload[k]
-            srv.audit(rec)
+            write = True
+            if not evaluated:  # rejections are bounded per seat so they cannot grow the log unboundedly
+                write, suppressed = srv.rejects.admit(seat)
+                if suppressed:
+                    rec["suppressed"] = suppressed
+            if write:
+                srv.audit(rec)
             return self.respond(code, payload)
 
         if self.headers.get("Transfer-Encoding"):
@@ -319,23 +520,22 @@ class Handler(BaseHTTPRequestHandler):
         if ref is not None and (not isinstance(ref, str) or len(ref) > REF_MAX
                                 or any(ord(c) < 32 or ord(c) == 127 for c in ref)):
             return reply(200, {"status": "invalid_request", "seat": seat, "ref": None})
-        rec["ref"] = ref
+        if ref is not None:  # the raw ref goes back to the caller only, never to the audit log
+            rec["ref_sha256"] = hashlib.sha256(ref.encode("utf-8", "surrogatepass")).hexdigest()
         if isinstance(body.get("text"), str):
             rec["text_sha256"] = hashlib.sha256(body["text"].encode("utf-8", "surrogatepass")).hexdigest()
         # Everything except ref goes to evaluate unchanged: it owns text/previous validation
         # (unknown keys, length, secrets tripwire → status "blocked").
         try:
             result = asyncio.run(srv.evaluate(body, send=srv.send_enabled))
-            if not isinstance(result, dict):
-                raise TypeError("evaluate returned non-dict")
         except Exception:  # noqa: BLE001 - the service must not fall over on evaluator faults
             result = {"mode": "shadow", "schema": 1, "status": "transport_config_error"}
-        out = dict(result, seat=seat, ref=ref)
         try:
-            json.dumps(out, allow_nan=False)
-        except (TypeError, ValueError):
-            out = {"mode": "shadow", "schema": 1, "status": "invalid_response", "seat": seat, "ref": ref}
-        return reply(200, out)
+            out = sanitize_result(result)
+        except (ValueError, TypeError, RecursionError):
+            out = {"mode": "shadow", "schema": 1, "status": "invalid_response"}
+        out.update(seat=seat, ref=ref)
+        return reply(200, out, evaluated=True)
 
 
 # ---------------------------------------------------------------- CLI
@@ -354,9 +554,11 @@ def serve():
     port = _env_int("JEV_SHADOW_PORT", DEFAULT_PORT, 1, 65535)
     rpm = _env_int("JEV_SHADOW_RPM", DEFAULT_RPM, 1, 600)
     cap = _env_int("JEV_SHADOW_DAILY_CAP", DEFAULT_DAILY_CAP, 1, 100000)
+    audit_max = _env_int("JEV_SHADOW_AUDIT_MAX_BYTES", DEFAULT_AUDIT_MAX_BYTES, 64 * 1024, 1024 ** 3)
     send = os.environ.get("JEV_SHADOW_SEND") == "1"
     server = JevShadow(("127.0.0.1", port), os.environ.get("JEV_SHADOW_TOKENS", DEFAULT_TOKENS),
-                       os.environ.get("JEV_SHADOW_AUDIT", DEFAULT_AUDIT), send_enabled=send, rpm=rpm, daily_cap=cap)
+                       os.environ.get("JEV_SHADOW_AUDIT", DEFAULT_AUDIT), send_enabled=send, rpm=rpm, daily_cap=cap,
+                       audit_max_bytes=audit_max)
     print(json.dumps({"service": "jev-shadow", "port": port, "send_enabled": send, "key_present": key_present(),
                       "evaluator": _jev_evaluate is not None, "rpm": rpm, "daily_cap": cap}), flush=True)
 

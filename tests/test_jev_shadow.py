@@ -6,6 +6,7 @@ import re
 import stat
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -19,6 +20,10 @@ from agentinfra.jev_shadow import JevShadow, Limits, create_token, load_tokens, 
 
 SECRET_KEY_VALUE = "tsk-" + "k" * 40
 SECRET_RE = re.compile(r"(?:bearer\s+|sk-)\S+|(?:api[-_ ]?key|password|secret|token)\s*[:=]", re.I)
+
+
+OK_ANSWERS = {"kind": {"choice": "result", "confidence": 0.9}, "role": {"choice": "review", "confidence": 0.8},
+              "review": {"noul": 0.7}, "evidence": {"score": 1.5, "confidence": 0.6}}
 
 
 class FakeEvaluate:
@@ -38,8 +43,7 @@ class FakeEvaluate:
             return dict(base, status="dry_run", questions=["kind", "role", "review", "evidence"])
         if not os.environ.get("TYPESAFE_API_KEY", "").strip():
             return dict(base, status="missing_key")
-        return dict(base, status="ok", answers={"kind": {"choice": "result", "confidence": 0.9}},
-                    input_tokens=123, latency_ms=45)
+        return dict(base, status="ok", answers=dict(OK_ANSWERS), input_tokens=123, latency_ms=45)
 
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -116,18 +120,18 @@ class TokenCLI(Base):
         with mock.patch.dict(os.environ, {"JEV_SHADOW_TOKENS": str(self.tokens_path)}):
             out = io.StringIO()
             with redirect_stdout(out):
-                self.assertEqual(main(["token", "create", "ext:dot"]), 0)
+                self.assertEqual(main(["token", "create", "dot:probe"]), 0)
             token = out.getvalue().strip()
             self.assertTrue(token.startswith("jev_") and len(token) > 40)
             out = io.StringIO()
             with redirect_stdout(out):
                 main(["token", "list"])
-            self.assertEqual(out.getvalue().split(), ["ext:dot", "gateway", "grok", "muse"])
+            self.assertEqual(out.getvalue().split(), ["dot:probe", "gateway", "grok", "muse"])
             self.assertNotIn(token, out.getvalue())
-            self.assertEqual(main(["token", "revoke", "ext:dot"]), 0)
+            self.assertEqual(main(["token", "revoke", "dot:probe"]), 0)
             self.assertEqual(main(["token", "create", "Bad Seat"]), 2)
             self.assertEqual(main(["token", "create", "muse"]), 2)  # no silent overwrite
-        self.assertNotIn("ext:dot", load_tokens(self.tokens_path))
+        self.assertNotIn("dot:probe", load_tokens(self.tokens_path))
         # revoked token stops working without restart
         self.assertTrue(revoke_token(self.tokens_path, "grok"))
         self.assertEqual(self.evaluate({"text": "x"}, self.grok)[0], 401)
@@ -218,7 +222,8 @@ class Service(Base):
         self.assertEqual(stat.S_IMODE(self.audit_path.stat().st_mode), 0o600)
         first, second = self.audit()
         self.assertEqual(first["seat"], "muse")
-        self.assertEqual(first["ref"], "r1")
+        self.assertNotIn("ref", first)
+        self.assertEqual(first["ref_sha256"], hashlib.sha256(b"r1").hexdigest())
         self.assertEqual(first["status"], "dry_run")
         self.assertEqual(first["text_sha256"], hashlib.sha256(text.encode()).hexdigest())
         self.assertTrue(first["ts"].endswith("Z"))
@@ -254,6 +259,225 @@ class Service(Base):
             self.assertEqual(self.evaluate({"text": "ok"}, self.gwtoken, {"X-Jev-Seat": seat})[0], 401, seat)
         code, out = self.evaluate({"text": "ok"}, self.gwtoken, {"X-Jev-Seat": "ext:dot"})
         self.assertEqual((code, out["seat"]), (200, "ext:dot"))
+
+
+class ReviewFixes(Base):
+    """Regression tests for the independent review (jev-brief2)."""
+
+    def raw_audit(self):
+        return self.audit_path.read_text() if self.audit_path.exists() else ""
+
+    # 1. audit secrecy / evaluator schema
+    def test_secret_ref_not_in_audit(self):
+        ref = "token=" + SECRET_KEY_VALUE
+        code, out = self.evaluate({"text": "ok", "ref": ref})
+        self.assertEqual((code, out["ref"]), (200, ref))  # response echoes ref unchanged
+        raw = self.raw_audit()
+        self.assertNotIn(SECRET_KEY_VALUE, raw)
+        self.assertEqual(self.audit()[-1]["ref_sha256"], hashlib.sha256(ref.encode()).hexdigest())
+
+    def _with(self, result):
+        async def ev(event, *, send=False):
+            return result
+        return self.base_of(self.make(evaluate=ev))
+
+    def test_extra_secret_fields_dropped(self):
+        url = self._with({"mode": "shadow", "schema": 1, "model": "jev-1.16.0", "status": "ok",
+                          "answers": dict(OK_ANSWERS), "input_tokens": 5, "latency_ms": 7.5,
+                          "api_key": SECRET_KEY_VALUE, "debug": {"auth": SECRET_KEY_VALUE}})
+        code, out = self.evaluate({"text": "ok"}, url=url)
+        self.assertEqual((code, out["status"]), (200, "ok"))
+        self.assertEqual(set(out), {"mode", "schema", "model", "status", "answers", "input_tokens", "latency_ms",
+                                    "seat", "ref"})
+        self.assertEqual(out["answers"], OK_ANSWERS)
+        self.assertNotIn(SECRET_KEY_VALUE, json.dumps(out))
+        self.assertNotIn(SECRET_KEY_VALUE, self.raw_audit())
+
+    def test_bad_answers_become_invalid_response(self):
+        bad = [
+            {"kind": {"choice": SECRET_KEY_VALUE, "confidence": 0.5}},           # unknown choice
+            {"kind": {"choice": "result", "confidence": 0.5, "leak": SECRET_KEY_VALUE}},  # extra field
+            {"kind": {"choice": "result", "confidence": 1.5}},                   # out of range
+            {"evidence": {"score": 3, "confidence": 0.5}},
+            {"review": {"noul": True}},                                           # bool is not a number
+            {"review": {"noul": SECRET_KEY_VALUE}},
+            {"extra_q": {"noul": 0.5}},
+        ]
+        for patch in bad:
+            answers = dict(OK_ANSWERS, **patch)
+            url = self._with({"mode": "shadow", "schema": 1, "status": "ok", "answers": answers})
+            code, out = self.evaluate({"text": "ok"}, url=url)
+            self.assertEqual((code, out["status"]), (200, "invalid_response"), patch)
+            self.assertNotIn("answers", out)
+            self.assertNotIn("answers", self.audit()[-1])
+        missing = {k: v for k, v in OK_ANSWERS.items() if k != "role"}
+        url = self._with({"mode": "shadow", "schema": 1, "status": "ok", "answers": missing})
+        self.assertEqual(self.evaluate({"text": "ok"}, url=url)[1]["status"], "invalid_response")
+        self.assertNotIn(SECRET_KEY_VALUE, self.raw_audit())
+
+    def test_bad_scalar_fields_and_status(self):
+        base = {"mode": "shadow", "schema": 1}
+        for result in (dict(base, status="pwned"), dict(base, status="http_error", code="500"),
+                       dict(base, status="timeout", latency_ms=-1), dict(base, status="ok", answers=OK_ANSWERS,
+                                                                         input_tokens=1.5),
+                       dict(base, status="dry_run", questions=[SECRET_KEY_VALUE]),
+                       dict(base, status="blocked", answers=OK_ANSWERS), {"status": "ok"}, "not a dict",
+                       dict(base, status="ok", answers=OK_ANSWERS, latency_ms=float("nan"))):
+            code, out = self.evaluate({"text": "ok"}, url=self._with(result))
+            self.assertEqual((code, out["status"]), (200, "invalid_response"), result)
+        code, out = self.evaluate({"text": "ok"}, url=self._with(dict(base, status="http_error", code=500,
+                                                                          latency_ms=12)))
+        self.assertEqual((out["status"], out["code"]), ("http_error", 500))
+        self.assertEqual(self.audit()[-1]["code"], 500)
+        self.assertNotIn(SECRET_KEY_VALUE, self.raw_audit())
+
+    # 2. token reload race
+    def test_concurrent_rotation_snapshot(self):
+        server = self.make()
+        stop = threading.Event()
+        errors = []
+
+        def reader():
+            while not stop.is_set():
+                tokens = server.tokens()
+                try:  # every published snapshot is a fully validated token map
+                    for seat, cfg in tokens.items():
+                        assert len(cfg["sha256"]) == 64 and cfg["scope"] == "jev", seat
+                except Exception as e:  # noqa: BLE001
+                    errors.append(e)
+        threads = [threading.Thread(target=reader) for _ in range(4)]
+        for t in threads:
+            t.start()
+        try:
+            for i in range(30):
+                tok = create_token(self.tokens_path, f"rot{i}")
+                self.assertIn(f"rot{i}", server.tokens())
+                self.assertTrue(revoke_token(self.tokens_path, f"rot{i}"))
+                # once revoke returns, the token must never authenticate again
+                self.assertIsNone(jev_shadow.authenticate(server.tokens(), "Bearer " + tok))
+        finally:
+            stop.set()
+            for t in threads:
+                t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(self.evaluate({"text": "ok"}, url=self.base_of(server))[0], 200)
+
+    def test_snapshot_is_single_tuple(self):
+        server = self.make()
+        server.tokens()
+        sig, tokens = server._token_snapshot
+        self.assertIsNotNone(sig)
+        self.assertIn("muse", tokens)
+        self.tokens_path.unlink()
+        self.assertEqual(server.tokens(), {})
+        self.assertEqual(server._token_snapshot, (None, {}))
+
+    # 3. concurrent create/revoke read-modify-write
+    def test_concurrent_create_no_lost_updates(self):
+        names = [f"seat{i}" for i in range(24)]
+        errors = []
+
+        def make(n):
+            try:
+                create_token(self.tokens_path, n)
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+        threads = [threading.Thread(target=make, args=(n,)) for n in names]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertTrue(set(names) <= set(load_tokens(self.tokens_path)))
+        threads = [threading.Thread(target=revoke_token, args=(self.tokens_path, n)) for n in names]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(set(load_tokens(self.tokens_path)), {"muse", "grok", "gateway"})
+
+    # 4. default paths
+    def test_default_paths(self):
+        self.assertEqual(jev_shadow.DEFAULT_TOKENS, "/var/lib/jev-shadow/jev-tokens.json")
+        self.assertEqual(jev_shadow.DEFAULT_AUDIT, "/var/lib/jev-shadow/jev-audit.jsonl")
+        unit = (Path(__file__).resolve().parent.parent / "deployment" / "jev-shadow.service").read_text()
+        self.assertIn("User=jevshadow", unit)
+        self.assertIn("StateDirectory=jev-shadow", unit)
+        self.assertNotIn("agentinfra\n", unit)
+
+    # 5. audit growth
+    def test_audit_rotation_two_generations(self):
+        server = self.make(audit_max_bytes=600)
+        url = self.base_of(server)
+        for i in range(20):
+            server.audit({"i": i, "pad": "x" * 100})
+        self.assertTrue(Path(str(self.audit_path) + ".1").exists())
+        self.assertTrue(Path(str(self.audit_path) + ".2").exists())
+        self.assertFalse(Path(str(self.audit_path) + ".3").exists())
+        for p in (self.audit_path, Path(str(self.audit_path) + ".1"), Path(str(self.audit_path) + ".2")):
+            self.assertLessEqual(p.stat().st_size, 600)
+        self.assertEqual(self.evaluate({"text": "ok"}, url=url)[0], 200)
+
+    def test_rejection_records_bounded(self):
+        for _ in range(12):
+            self.assertEqual(self.evaluate({"text": "x" * (17 * 1024)})[0], 413)
+        recs = [r for r in self.audit() if r["seat"] == "muse"]
+        self.assertEqual(len(recs), jev_shadow.REJECT_AUDIT_PER_MIN)
+        # evaluated requests are always recorded
+        self.evaluate({"text": "ok"})
+        self.assertEqual(self.audit()[-1]["status"], "dry_run")
+
+    def test_reject_audit_reports_suppressed(self):
+        t = [0.0]
+        ra = jev_shadow.RejectAudit(per_min=2, clock=lambda: t[0])
+        self.assertEqual([ra.admit("a") for _ in range(4)], [(True, 0), (True, 0), (False, 0), (False, 0)])
+        t[0] = 60.0
+        self.assertEqual(ra.admit("a"), (True, 2))
+        self.assertEqual(ra.admit("b"), (True, 0))
+
+    def test_audit_failure_warns_without_content(self):
+        server = self.make()
+        server.audit_path = Path(self.tmp.name) / "missing-dir" / "audit.jsonl"
+        err = io.StringIO()
+        with mock.patch.object(jev_shadow.sys, "stderr", err):
+            server.audit({"seat": "muse", "secret": SECRET_KEY_VALUE})
+            server.audit({"seat": "muse"})
+        lines = err.getvalue().splitlines()
+        self.assertEqual(lines, ["jev-shadow: audit write failed (ENOENT)"])  # rate limited to one
+        self.assertNotIn(SECRET_KEY_VALUE, err.getvalue())
+
+    # 6. bounded connections
+    def test_connection_cap(self):
+        import socket
+        server = self.make(max_connections=2)
+        url = self.base_of(server)
+        held = [socket.create_connection(server.server_address) for _ in range(2)]
+        self.addCleanup(lambda: [s.close() for s in held])
+        time.sleep(0.2)
+        extra = socket.create_connection(server.server_address)
+        extra.settimeout(3)
+        extra.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+        try:
+            data = extra.recv(100)
+        except ConnectionResetError:
+            data = b""
+        extra.close()
+        self.assertEqual(data, b"")  # closed before a handler thread was spawned
+        for s in held:
+            s.close()
+        time.sleep(0.2)
+        self.assertEqual(call(url, "/health")[0], 200)
+
+    # 8. ext: reserved for gateway delegation
+    def test_ext_prefix_reserved(self):
+        with self.assertRaises(ValueError):
+            create_token(self.tokens_path, "ext:dot")
+        data = json.loads(self.tokens_path.read_text())
+        data["ext:dot"] = {"sha256": "b" * 64, "scope": "jev"}
+        self.tokens_path.write_text(json.dumps(data))
+        with self.assertRaises(ValueError):
+            load_tokens(self.tokens_path)
+        self.assertEqual(self.evaluate({"text": "ok"})[0], 401)  # fail closed
 
 
 class SendEnabled(Base):
@@ -327,6 +551,27 @@ class GatewayForward(Base):
         # upstream 401 (miswired token) surfaces as 503 without detail
         self.gw.jev_token = self.muse.replace("jev_", "bad_")
         self.assertEqual(self.ext("dot", {"text": "ok"}), (503, {"error": "jev_unavailable"}))
+
+    def test_ordinary_seat_token_as_gateway_token_rejected(self):
+        # JEV_GATEWAY_TOKEN misconfigured with a normal seat token: upstream answers as "muse"
+        self.gw.jev_token = self.muse
+        self.assertEqual(self.ext("dot", {"text": "ok"}), (503, {"error": "jev_unavailable"}))
+        self.assertEqual(self.audit()[-1]["seat"], "muse")  # upstream did run, but nothing returned
+
+    def test_reserialized_compact_utf8_and_size(self):
+        text = "日本語の報告" * 10
+        self.assertEqual(self.ext("dot", {"text": text})[1]["status"], "dry_run")
+        self.assertEqual(self.fake.calls[-1][0], {"text": text})
+        # \uXXXX-escaped input (~15 KiB) re-encodes as compact UTF-8 (~7 KiB) and passes
+        body = json.dumps({"text": "あ" * 2500}).encode()
+        self.assertTrue(12 * 1024 < len(body) < 16 * 1024)
+        self.assertEqual(self.ext("dot", body)[0], 200)
+        # input under the limit whose re-encoding grows past it (1e15 -> 1000000000000000.0)
+        grow = ('{"text":"ok","n":[' + ",".join(["1e15"] * 3000) + "]}").encode()
+        self.assertLess(len(grow), 16 * 1024)
+        n = len(self.fake.calls)
+        self.assertEqual(self.ext("dot", grow), (413, {"error": "too_large"}))
+        self.assertEqual(len(self.fake.calls), n)
 
     def test_client_config_validation(self):
         path = Path(self.tmp.name) / "clients.json"

@@ -4,17 +4,18 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=agentinfra
-Group=agentinfra
+# Dedicated account (create once: useradd --system --no-create-home --shell /usr/sbin/nologin jevshadow)
+User=jevshadow
+Group=jevshadow
 WorkingDirectory=/opt/agent-infrastructure
-StateDirectory=agent-infrastructure
+StateDirectory=jev-shadow
 StateDirectoryMode=0700
 UMask=0077
 Environment=PYTHONPATH=/opt/agent-infrastructure:/opt/JEV/src
-Environment=JEV_SHADOW_TOKENS=/var/lib/agent-infrastructure/jev-tokens.json
-Environment=JEV_SHADOW_AUDIT=/var/lib/agent-infrastructure/jev-audit.jsonl
+Environment=JEV_SHADOW_TOKENS=/var/lib/jev-shadow/jev-tokens.json
+Environment=JEV_SHADOW_AUDIT=/var/lib/jev-shadow/jev-audit.jsonl
 # Optional key/enable file, root:root 0600. systemd (PID 1, as root) reads it before
-# dropping to User=agentinfra, so the service account never needs read access to it.
+# dropping to User=jevshadow, so the service account never needs read access to it.
 # Holds TYPESAFE_API_KEY=... and, only after owner approval, JEV_SHADOW_SEND=1.
 # JEV_SHADOW_SEND is deliberately not set here: sending is disabled by default.
 EnvironmentFile=-/etc/agent-infrastructure/jev.env
