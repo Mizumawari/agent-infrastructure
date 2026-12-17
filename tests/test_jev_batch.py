@@ -127,6 +127,48 @@ class JevBatchTest(unittest.TestCase):
         r2 = self.run_batch(doc, ok_evaluator(calls))
         self.assertEqual(r2["totals"]["ok"], 1)
 
+    def test_service_side_statuses_pending_not_finalised(self):
+        # dry_run / missing_key / config / auth / upstream 5xx are not a verdict
+        # on the item: the batch must stay resumable, not be cached as final.
+        for status, code in [("dry_run", None), ("missing_key", None),
+                             ("transport_config_error", None),
+                             ("unauthorized", 401), ("http_error", 503),
+                             ("http_error", 429), ("http_error", None),
+                             ("something_new", None)]:
+            with self.subTest(status=status, code=code):
+                state = jb.State(Path(self.tmp.name) / f"s-{status}-{code}")
+                doc = req([{"item_id": "a", "text": "x"},
+                           {"item_id": "b", "text": "y"}])
+                seen = []
+
+                def down(item):
+                    seen.append(item["item_id"])
+                    return {"status": status, "code": code} if code else {"status": status}
+                r = jb.process(doc, state=state, evaluate=down, pace_seconds=0)
+                self.assertEqual(seen, ["a"])  # stops after the first one
+                self.assertEqual(r["totals"]["pending"], 2)
+                self.assertEqual(r["stopped"], status)
+                calls = []
+                r2 = jb.process(doc, state=state, evaluate=ok_evaluator(calls),
+                                pace_seconds=0)
+                self.assertEqual(calls, ["a", "b"])
+                self.assertEqual(r2["totals"]["ok"], 2)
+
+    def test_upstream_4xx_and_blocked_are_final(self):
+        for resp in [{"status": "http_error", "code": 400},
+                     {"status": "blocked"}, {"status": "invalid_request"}]:
+            with self.subTest(resp=resp):
+                state = jb.State(Path(self.tmp.name) / f"f-{resp['status']}-{resp.get('code')}")
+                doc = req([{"item_id": "a", "text": "x"}])
+                r = jb.process(doc, state=state, evaluate=lambda i, r=resp: dict(r),
+                               pace_seconds=0)
+                self.assertEqual(r["items"][0]["status"], resp["status"])
+                self.assertEqual(r["totals"]["pending"], 0)
+                calls = []
+                jb.process(doc, state=state, evaluate=ok_evaluator(calls),
+                           pace_seconds=0)
+                self.assertEqual(calls, [])  # cached, never re-charged
+
     def test_timeout_ambiguous_never_replays(self):
         def timeout(item):
             return {"status": "timeout"}

@@ -70,6 +70,25 @@ TRIPWIRE = [
     re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
 ]
+# Statuses that are a real verdict on the item and may be cached as final.
+FINAL_STATUSES = frozenset({"ok", "blocked", "invalid_response",
+                            "invalid_request", "too_large"})
+# Upstream may have accepted the call: keep the reservation, never replay.
+AMBIGUOUS_STATUSES = frozenset({"timeout", "transport_error"})
+# Anything else (rate_limited, busy, daily_cap, dry_run, missing_key,
+# transport_config_error, unauthorized, upstream 5xx/429 http_error, unknown)
+# says the service did not evaluate the item: release it, stop, retry later.
+
+
+def _is_final(status, code):
+    if status in FINAL_STATUSES:
+        return True
+    # An upstream 4xx other than 408/429 is a verdict on this request;
+    # retrying it would stall the batch on every run.
+    return status == "http_error" and isinstance(code, int) \
+        and 400 <= code < 500 and code not in (408, 429)
+
+
 SHADOW_NOTE = ("shadow evaluation only: advisory results for comparison with "
                "human routing; do not use for automatic routing/notification")
 
@@ -329,13 +348,15 @@ def process(doc, *, state, evaluate, pace_seconds=DEFAULT_PACE_SECONDS,
         resp = evaluate(item)
         called += 1
         status = resp.get("status") or resp.get("error") or "invalid_response"
-        if status in ("timeout", "transport_error"):
+        if status in AMBIGUOUS_STATUSES:
             # Ambiguous: upstream may have accepted. Keep the reservation.
             entry = {"item_id": item_id, "status": "pending",
                      "error": "ambiguous_inflight"}
             stopped = "ambiguous_inflight"
-        elif status in ("rate_limited", "daily_cap", "busy"):
-            # Definite non-acceptance: release the reservation, retry later.
+        elif not _is_final(status, resp.get("code")):
+            # The service did not evaluate the item (cap, dry run, missing key,
+            # auth/config fault, upstream 5xx): release the reservation and
+            # stop, so the batch is retried instead of being finalised.
             del done[item_id]
             cache["items"] = done
             state.save_batch(cache)
