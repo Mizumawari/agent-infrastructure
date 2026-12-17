@@ -35,12 +35,14 @@ Token: JEV_BATCH_TOKEN env, or --token-file (read, never logged).
 See docs/jev-batch-relay.md.
 """
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import re
 import sys
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -59,8 +61,10 @@ ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 # The evaluator has its own tripwire; this stops it leaving the relay at all.
 TRIPWIRE = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"),
-    re.compile(r"\b(sk|pk|api|key|token|secret|password|passwd)[-_ ]?[:=]\s*\S{8,}", re.I),
+    re.compile(r"\bbearer\s+[A-Za-z0-9._~+/=-]{16,}", re.I),
+    re.compile(r"(api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passwd|token|key)"
+               r"\s*[:=]\s*\S{8,}", re.I),
+    re.compile(r"\bjev_[A-Za-z0-9_-]{16,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
@@ -79,7 +83,8 @@ def validate_request(doc):
     if not isinstance(doc, dict) or doc.get("schema") != REQUEST_SCHEMA:
         return None, [], "bad_schema"
     batch_id = doc.get("batch_id")
-    if not isinstance(batch_id, str) or not ID_RE.fullmatch(batch_id):
+    if not isinstance(batch_id, str) or not ID_RE.fullmatch(batch_id) \
+            or _tripwire_hit(batch_id):
         return None, [], "bad_batch_id"
     raw = doc.get("items")
     if not isinstance(raw, list) or not raw:
@@ -92,7 +97,8 @@ def validate_request(doc):
             items.append({"item_id": None, "error": "item_not_object"})
             continue
         item_id = entry.get("item_id")
-        item = {"item_id": item_id if isinstance(item_id, str) else None}
+        item = {"item_id": item_id if isinstance(item_id, str)
+                and not _tripwire_hit(item_id) else None}
         text, previous, ref = entry.get("text"), entry.get("previous"), entry.get("ref")
         if not item["item_id"] or not ID_RE.fullmatch(item["item_id"]):
             item["error"] = "bad_item_id"
@@ -108,7 +114,7 @@ def validate_request(doc):
         elif ref is not None and (not isinstance(ref, str) or len(ref) > MAX_REF
                                   or any(ord(c) < 32 for c in ref)):
             item["error"] = "bad_ref"
-        elif _tripwire_hit(text, previous or ""):
+        elif _tripwire_hit(text, previous or "", ref or ""):
             item["error"] = "secret_tripwire"
         else:
             item.update(text=text, previous=previous, ref=ref)
@@ -118,26 +124,48 @@ def validate_request(doc):
     return batch_id, items, None
 
 
+class StateCorrupt(Exception):
+    pass
+
+
 class State:
-    """Persisted per-batch item cache + daily research counter (JSON files)."""
+    """Persisted per-batch item cache + daily research counter (JSON files).
+
+    Fail closed: unreadable/corrupt state raises StateCorrupt and no calls
+    are made (a reset counter/cache would break caps and idempotency).
+    """
 
     def __init__(self, state_dir):
         self.dir = Path(state_dir)
         (self.dir / "batches").mkdir(parents=True, exist_ok=True)
+        self._lock_fh = None
+
+    def lock(self):
+        """Exclusive lock for the whole run (concurrent relays must not race)."""
+        self._lock_fh = open(self.dir / ".lock", "a+")
+        fcntl.flock(self._lock_fh, fcntl.LOCK_EX)
+        return self
+
+    def _read_json(self, path, default):
+        if not path.exists():
+            return default
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise StateCorrupt(f"{path.name}: {type(e).__name__}") from e
+        if not isinstance(doc, dict):
+            raise StateCorrupt(f"{path.name}: not an object")
+        return doc
 
     def _batch_path(self, batch_id):
         return self.dir / "batches" / f"{batch_id}.json"
 
     def load_batch(self, batch_id):
-        p = self._batch_path(batch_id)
-        if p.exists():
-            try:
-                doc = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(doc, dict) and isinstance(doc.get("items"), dict):
-                    return doc
-            except (OSError, ValueError):
-                pass
-        return {"batch_id": batch_id, "items": {}}
+        doc = self._read_json(self._batch_path(batch_id),
+                              {"batch_id": batch_id, "items": {}})
+        if not isinstance(doc.get("items"), dict):
+            raise StateCorrupt(f"{batch_id}: items not an object")
+        return doc
 
     def save_batch(self, doc):
         p = self._batch_path(doc["batch_id"])
@@ -147,21 +175,12 @@ class State:
         tmp.replace(p)
 
     def daily_used(self, day):
-        p = self.dir / "daily.json"
-        try:
-            doc = json.loads(p.read_text(encoding="utf-8"))
-            return int(doc.get(day, 0)) if isinstance(doc, dict) else 0
-        except (OSError, ValueError):
-            return 0
+        doc = self._read_json(self.dir / "daily.json", {})
+        return int(doc.get(day, 0))
 
     def daily_add(self, day, n=1):
         p = self.dir / "daily.json"
-        try:
-            doc = json.loads(p.read_text(encoding="utf-8"))
-            if not isinstance(doc, dict):
-                doc = {}
-        except (OSError, ValueError):
-            doc = {}
+        doc = self._read_json(p, {})
         doc = {k: v for k, v in doc.items() if k >= day}  # drop old days
         doc[day] = int(doc.get(day, 0)) + n
         tmp = p.with_suffix(".tmp")
@@ -170,8 +189,31 @@ class State:
         tmp.replace(p)
         return doc[day]
 
+    def pace(self, pace_seconds, sleep, now_ts):
+        """Persisted pacing across batches/invocations (<10 calls/min)."""
+        p = self.dir / "last-call.json"
+        last = self._read_json(p, {}).get("ts", 0)
+        wait = pace_seconds - (now_ts - last)
+        if wait > 0:
+            sleep(wait)
+            now_ts += wait
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"ts": now_ts}), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(p)
+        return now_ts
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # never forward the Authorization header elsewhere
+
 
 def http_evaluator(url, token, timeout=30):
+    host = urllib.parse.urlparse(url).hostname
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise ValueError(f"jev_batch: refusing non-loopback URL host {host!r}")
+
     def evaluate(item):
         payload = {"text": item["text"]}
         if item.get("previous"):
@@ -183,25 +225,36 @@ def http_evaluator(url, token, timeout=30):
             headers={"Content-Type": "application/json",
                      "Authorization": f"Bearer {token}"}, method="POST")
         # Loopback only by default; never route through a proxy.
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                             _NoRedirect())
         try:
             with opener.open(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             try:
-                return json.loads(e.read().decode("utf-8"))
+                body = json.loads(e.read().decode("utf-8"))
             except Exception:  # noqa: BLE001
                 return {"status": "http_error", "code": e.code}
+            if isinstance(body, dict) and "status" not in body and "error" in body:
+                # jev-shadow 429s are {"error": "rate_limited"|"busy"|"daily_cap"}
+                body = {"status": body["error"], "code": e.code}
+            return body
         except Exception as e:  # noqa: BLE001 - transport failure is a status
             return {"status": "transport_error", "error": type(e).__name__}
     return evaluate
 
 
 def process(doc, *, state, evaluate, pace_seconds=DEFAULT_PACE_SECONDS,
-            daily_slice=DEFAULT_DAILY_SLICE, sleep=time.sleep, now=None):
-    """Process one request document; returns the results document."""
+            daily_slice=DEFAULT_DAILY_SLICE, sleep=time.sleep, now=None,
+            clock=time.time):
+    """Process one request document; returns the results document.
+
+    Idempotency: before each call an in-flight reservation is persisted.
+    A crash/timeout after upstream acceptance therefore never replays the
+    call on re-run; the item stays pending with
+    error=ambiguous_inflight (manual reconciliation, never double-charge).
+    """
     now = now or datetime.now(timezone.utc)
-    day = now.strftime("%Y-%m-%d")
     batch_id, items, fatal = validate_request(doc)
     results = {"schema": RESULTS_SCHEMA, "batch_id": batch_id,
                "processed_at": now.isoformat(), "shadow": SHADOW_NOTE,
@@ -209,14 +262,20 @@ def process(doc, *, state, evaluate, pace_seconds=DEFAULT_PACE_SECONDS,
     if fatal:
         results["error"] = fatal
         return results
-    cache = state.load_batch(batch_id)
-    done = cache["items"]
+    try:
+        cache = state.load_batch(batch_id)
+    except StateCorrupt:
+        results["error"] = "state_corrupt_fail_closed"
+        return results
     request_hash = hashlib.sha256(json.dumps(
         doc, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     if cache.get("request_sha256") not in (None, request_hash):
         results["error"] = "batch_id_reused_with_different_content"
         return results
+    if cache.get("final_results") is not None:
+        return cache["final_results"]  # stable bytes: no re-publish churn
     cache["request_sha256"] = request_hash
+    done = cache["items"]
 
     called = invalid = 0
     stopped = None
@@ -226,44 +285,74 @@ def process(doc, *, state, evaluate, pace_seconds=DEFAULT_PACE_SECONDS,
             results["items"].append({"item_id": item_id, "status": "rejected",
                                      "error": item["error"]})
             continue
-        if item_id in done:  # idempotent: never charge twice
-            results["items"].append(done[item_id])
+        prior = done.get(item_id)
+        if prior is not None and prior.get("status") != "in_flight":
+            results["items"].append(prior)  # idempotent: never charge twice
+            continue
+        if prior is not None:  # in-flight reservation from a crashed/timed-out run
+            results["items"].append({"item_id": item_id, "status": "pending",
+                                     "error": "ambiguous_inflight"})
             continue
         if stopped:
             results["items"].append({"item_id": item_id, "status": "pending",
                                      "error": stopped})
             continue
-        if state.daily_used(day) >= daily_slice:
-            stopped = "daily_research_slice_exhausted"
+        day = datetime.fromtimestamp(clock(), timezone.utc).strftime("%Y-%m-%d")
+        try:
+            if state.daily_used(day) >= daily_slice:
+                stopped = "daily_research_slice_exhausted"
+                results["items"].append({"item_id": item_id, "status": "pending",
+                                         "error": stopped})
+                continue
+            if pace_seconds:
+                state.pace(pace_seconds, sleep, clock())
+            # Reserve before calling: counter + in-flight marker persisted first,
+            # so a crash cannot re-charge or replay.
+            state.daily_add(day)
+            done[item_id] = {"item_id": item_id, "status": "in_flight",
+                             "reserved_day": day}
+            cache["items"] = done
+            state.save_batch(cache)
+        except StateCorrupt:
+            results["error"] = "state_corrupt_fail_closed"
+            stopped = "state_corrupt_fail_closed"
             results["items"].append({"item_id": item_id, "status": "pending",
                                      "error": stopped})
             continue
-        if called and pace_seconds:
-            sleep(pace_seconds)
-        state.daily_add(day)  # count before the call: a crash must not re-charge
         resp = evaluate(item)
         called += 1
-        entry = {"item_id": item_id, "status": resp.get("status", "invalid_response")}
-        for key in ("model", "answers", "latency_ms", "input_tokens", "code"):
-            if key in resp:
-                entry[key] = resp[key]
-        if entry["status"] == "invalid_response":
-            invalid += 1
-        if entry["status"] in ("rate_limited", "daily_cap", "busy",
-                               "transport_error", "timeout"):
-            # Transient: leave pending for a later run, do not cache as final.
+        status = resp.get("status") or resp.get("error") or "invalid_response"
+        if status in ("timeout", "transport_error"):
+            # Ambiguous: upstream may have accepted. Keep the reservation.
             entry = {"item_id": item_id, "status": "pending",
-                     "error": entry["status"]}
-            stopped = entry["error"]
+                     "error": "ambiguous_inflight"}
+            stopped = "ambiguous_inflight"
+        elif status in ("rate_limited", "daily_cap", "busy"):
+            # Definite non-acceptance: release the reservation, retry later.
+            del done[item_id]
+            cache["items"] = done
+            state.save_batch(cache)
+            entry = {"item_id": item_id, "status": "pending", "error": status}
+            stopped = status
         else:
+            entry = {"item_id": item_id, "status": status}
+            for key in ("model", "answers", "latency_ms", "input_tokens", "code"):
+                if key in resp:
+                    entry[key] = resp[key]
+            if status == "invalid_response":
+                invalid += 1
             done[item_id] = entry
             cache["items"] = done
             state.save_batch(cache)
         results["items"].append(entry)
         if called >= 10 and invalid / called > INVALID_RATE_LIMIT:
             stopped = "invalid_rate_over_10pct"
-    state.save_batch(cache)
     ok = [i for i in results["items"] if i["status"] == "ok"]
+    day = datetime.fromtimestamp(clock(), timezone.utc).strftime("%Y-%m-%d")
+    try:
+        used = state.daily_used(day)
+    except StateCorrupt:
+        used = None
     results["totals"] = {
         "items": len(results["items"]), "ok": len(ok),
         "rejected": sum(i["status"] == "rejected" for i in results["items"]),
@@ -271,11 +360,15 @@ def process(doc, *, state, evaluate, pace_seconds=DEFAULT_PACE_SECONDS,
         "called_this_run": called,
         "input_tokens": sum(i.get("input_tokens", 0) for i in ok),
         "latency_ms_total": round(sum(i.get("latency_ms", 0) for i in ok), 1),
-        "daily_research_used": state.daily_used(day),
+        "daily_research_used": used,
         "daily_research_slice": daily_slice,
     }
     if stopped:
         results["stopped"] = stopped
+    if results["totals"]["pending"] == 0 and "error" not in results:
+        cache["final_results"] = results
+    cache["items"] = done
+    state.save_batch(cache)
     return results
 
 
@@ -304,11 +397,15 @@ def main(argv=None):
     if not token:
         print("jev_batch: no token (JEV_BATCH_TOKEN or --token-file)", file=sys.stderr)
         return 2
-    state = State(a.state_dir)
+    state = State(a.state_dir).lock()
     evaluate = http_evaluator(a.url, token)
     paths = [Path(a.path)] if a.cmd == "process" else sorted(Path(a.path).glob("*.json"))
     rc = 0
     for path in paths:
+        if path.is_symlink():
+            print(f"jev_batch: {path.name}: symlink refused", file=sys.stderr)
+            rc = 1
+            continue
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as e:
@@ -318,11 +415,19 @@ def main(argv=None):
             continue
         results = process(doc, state=state, evaluate=evaluate,
                           pace_seconds=a.pace_seconds, daily_slice=a.daily_slice)
-        out = Path(a.out) if a.cmd == "process" else \
-            Path(a.out_dir) / f"{results.get('batch_id') or path.stem}.results.json"
+        if a.cmd == "process":
+            out = Path(a.out)
+        elif results.get("error") or not results.get("batch_id"):
+            # Never overwrite a legitimate results file with a rejection.
+            out = Path(a.out_dir) / f"{path.stem}.rejected.json"
+        else:
+            out = Path(a.out_dir) / f"{results['batch_id']}.results.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(results, ensure_ascii=False, indent=1),
+        tmp = out.with_suffix(".tmp")
+        tmp.write_text(json.dumps(results, ensure_ascii=False, indent=1),
                        encoding="utf-8")
+        os.chmod(tmp, 0o640)
+        tmp.replace(out)
         print(json.dumps({"batch_id": results.get("batch_id"),
                           "totals": results.get("totals"),
                           "error": results.get("error"),

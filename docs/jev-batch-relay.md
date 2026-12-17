@@ -67,9 +67,9 @@ input_tokens`（または `error`）、合計 `totals`、shadow 注記。
 ## 配備（VPS）
 
 - `deployment/jev-batch-relay.service` / `.timer`（10分間隔、bridge 後段）。
-- 状態 `/var/lib/jev-batch/{state,results}`（root、0700）。
-- トークンは `/root/.agent-infra-jev-token`（muse 席、0600）を
-  `--token-file` で読む。ログ・結果に出さない。
+- 状態 `/var/lib/jev-batch/state`（root 0700）、結果 staging `results/`（root:learninglab 0750、ファイル0640）。
+- トークンは systemd `LoadCredential` で `/root/.agent-infra-jev-token`
+  （muse 席、0600）から渡す（ProtectHome のまま /root を開けない）。ログ・結果に出さない。
 - 結果の Drive 配置は wrapper `deployment/jev-batch-relay.sh` が
   learninglab ユーザーで rclone `copyto`（変化したファイルのみ）。
 - 停止: `systemctl disable --now jev-batch-relay.timer`。

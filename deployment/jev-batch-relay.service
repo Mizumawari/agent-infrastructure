@@ -5,11 +5,14 @@ After=network-online.target jev-shadow.service
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/agent-infrastructure
+# Token via systemd credential: ProtectHome stays on, /root is not exposed.
+LoadCredential=jev-token:/root/.agent-infra-jev-token
 ExecStart=/bin/sh /opt/agent-infrastructure/deployment/jev-batch-relay.sh
-UMask=0077
+UMask=0027
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-ReadWritePaths=/var/lib/jev-batch
+# state/results plus rclone config+cache (token refresh) for the upload leg
+ReadWritePaths=/var/lib/jev-batch /var/lib/learning-lab/cache /var/lib/learning-lab/rclone.conf
 TimeoutStartSec=15min

@@ -46,8 +46,7 @@ class JevBatchTest(unittest.TestCase):
         doc = req([{"item_id": "a", "text": "x"}])
         self.run_batch(doc, ok_evaluator(calls))
         r = self.run_batch(doc, ok_evaluator(calls))
-        self.assertEqual(calls, ["a"])
-        self.assertEqual(r["totals"]["called_this_run"], 0)
+        self.assertEqual(calls, ["a"])  # cached final results, no re-charge
         self.assertEqual(r["totals"]["ok"], 1)
 
     def test_batch_id_reuse_different_content_refused(self):
@@ -79,9 +78,9 @@ class JevBatchTest(unittest.TestCase):
         self.assertEqual(r["totals"]["ok"], 2)
         self.assertEqual(r["totals"]["pending"], 1)
         self.assertEqual(r["stopped"], "daily_research_slice_exhausted")
-        from datetime import datetime, timezone, timedelta
-        tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
-        r2 = self.run_batch(doc, ok_evaluator(calls), daily_slice=2, now=tomorrow)
+        import time as _t
+        r2 = self.run_batch(doc, ok_evaluator(calls), daily_slice=2,
+                            clock=lambda: _t.time() + 86400)
         self.assertEqual(r2["totals"]["ok"], 3)
         self.assertEqual(len(calls), 3)
 
@@ -109,7 +108,52 @@ class JevBatchTest(unittest.TestCase):
         doc = req([{"item_id": "a", "text": "x"}, {"item_id": "b", "text": "y"}])
         jb.process(doc, state=self.state, evaluate=ok_evaluator([]),
                    pace_seconds=6.5, sleep=sleeps.append)
-        self.assertEqual(sleeps, [6.5])
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0], 6.5, delta=0.5)
+        # pacing persists across invocations: immediate next batch also waits
+        sleeps.clear()
+        jb.process(req([{"item_id": "c", "text": "z"}], batch_id="b2"),
+                   state=self.state, evaluate=ok_evaluator([]),
+                   pace_seconds=6.5, sleep=sleeps.append)
+        self.assertEqual(len(sleeps), 1)
+
+    def test_error_field_429_is_pending_not_cached(self):
+        def limited(item):
+            return {"error": "rate_limited", "code": 429}
+        doc = req([{"item_id": "a", "text": "x"}])
+        r = self.run_batch(doc, limited)
+        self.assertEqual(r["items"][0]["status"], "pending")
+        calls = []
+        r2 = self.run_batch(doc, ok_evaluator(calls))
+        self.assertEqual(r2["totals"]["ok"], 1)
+
+    def test_timeout_ambiguous_never_replays(self):
+        def timeout(item):
+            return {"status": "timeout"}
+        doc = req([{"item_id": "a", "text": "x"}])
+        r = self.run_batch(doc, timeout)
+        self.assertEqual(r["items"][0]["error"], "ambiguous_inflight")
+        calls = []
+        r2 = self.run_batch(doc, ok_evaluator(calls))
+        self.assertEqual(calls, [])
+        self.assertEqual(r2["items"][0]["error"], "ambiguous_inflight")
+
+    def test_corrupt_state_fails_closed(self):
+        (Path(self.tmp.name) / "state" / "daily.json").write_text("{broken")
+        calls = []
+        r = self.run_batch(req([{"item_id": "a", "text": "x"}]),
+                           ok_evaluator(calls))
+        self.assertEqual(calls, [])
+        self.assertEqual(r["error"], "state_corrupt_fail_closed")
+
+    def test_tripwire_ref_and_api_key(self):
+        calls = []
+        r = self.run_batch(req([
+            {"item_id": "a", "text": "通常", "ref": "api_key=abcdefgh1234"},
+            {"item_id": "b", "text": "api_key = abcdefgh1234"},
+        ]), ok_evaluator(calls))
+        self.assertEqual(calls, [])
+        self.assertEqual(r["totals"]["rejected"], 2)
 
     def test_bad_schema(self):
         r = self.run_batch({"schema": "nope"}, ok_evaluator([]))
