@@ -186,13 +186,14 @@ def read_export(root, name, max_age, now=None, max_age_cap=DEFAULT_MAX_AGE_CAP):
 class RateLimiter:
     """Fixed one-minute windows per key. Thread-safe; keys are bounded by the caller."""
 
-    def __init__(self, limit):
+    def __init__(self, limit, clock=time.monotonic):
         self.limit = limit
+        self.clock = clock
         self.windows = {}
         self.lock = threading.Lock()
 
     def permit(self, key):
-        minute = int(time.monotonic() // 60)
+        minute = int(self.clock() // 60)
         with self.lock:
             old, count = self.windows.get(key, (-1, 0))
             count = count + 1 if old == minute else 1
@@ -206,24 +207,24 @@ class Gateway(ThreadingHTTPServer):
     def __init__(self, address, root, clients, max_age=900, rpm=30, clients_path=None,
                  access_aud=None, require_access=False, max_concurrency=8, unauth_rpm=60,
                  max_age_cap=DEFAULT_MAX_AGE_CAP, internal_url=None, proxy_token=None, signal_rpm=SIGNAL_RPM,
-                 jev_url=None, jev_token=None, jev_rpm=JEV_RPM):
+                 jev_url=None, jev_token=None, jev_rpm=JEV_RPM, clock=time.monotonic):
         super().__init__(address, Handler)
         # JEV shadow evaluation is forwarded with a gateway act-as token held only in memory.
         self.jev_url = jev_url.rstrip("/") if jev_url and jev_token else None
         self.jev_token = jev_token
-        self.jev_rates = RateLimiter(min(jev_rpm, JEV_RPM))
+        self.jev_rates = RateLimiter(min(jev_rpm, JEV_RPM), clock)
         # Signals are proxied to the internal API with a proxy-scope token held only in memory.
         self.internal_url = internal_url.rstrip("/") if internal_url and proxy_token else None
         self.proxy_token = proxy_token
-        self.signal_rates = RateLimiter(signal_rpm)
+        self.signal_rates = RateLimiter(signal_rpm, clock)
         self.pollers = threading.BoundedSemaphore(SIGNAL_POLLERS)
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
         self.root, self.clients, self.max_age, self.max_age_cap = root, clients, max_age, max_age_cap
         self.clients_path = clients_path
         self.require_access = require_access or bool(access_aud)
         self.access_aud = access_aud
-        self.rates = RateLimiter(rpm)
-        self.unauth = RateLimiter(unauth_rpm)  # one shared bucket for failed/absent auth
+        self.rates = RateLimiter(rpm, clock)
+        self.unauth = RateLimiter(unauth_rpm, clock)  # one shared bucket for failed/absent auth
         self.slots = threading.BoundedSemaphore(max_concurrency)
         # Cap connections still in the request-read phase (before do_GET /
         # do_POST admission), so slow-trickling headers cannot spawn
