@@ -249,9 +249,16 @@ class Service(Base):
         self.assertEqual(self.evaluate({"text": "ok"}, url=url)[1]["status"], "transport_config_error")
         self.assertEqual(call(url, "/health")[0], 200)
 
-    def test_seat_header_ignored_for_ordinary_tokens(self):
-        code, out = self.evaluate({"text": "ok"}, headers={"X-Jev-Seat": "ext:dot"})
+    def test_seat_header_with_ordinary_token_rejected(self):
+        # a delegation claim on a non-gateway token is rejected before evaluation/quota/audit
+        for seat in ("ext:dot", "muse", ""):
+            self.assertEqual(self.evaluate({"text": "ok"}, headers={"X-Jev-Seat": seat}),
+                             (401, {"error": "unauthorized"}), seat)
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.audit(), [])
+        code, out = self.evaluate({"text": "ok"})  # no header: unaffected, quota not consumed
         self.assertEqual((code, out["seat"]), (200, "muse"))
+        self.assertEqual([r["seat"] for r in self.audit()], ["muse"])
 
     def test_gateway_token_needs_ext_seat(self):
         self.assertEqual(self.evaluate({"text": "ok"}, self.gwtoken)[0], 401)
@@ -322,7 +329,13 @@ class ReviewFixes(Base):
                                                                          input_tokens=1.5),
                        dict(base, status="dry_run", questions=[SECRET_KEY_VALUE]),
                        dict(base, status="blocked", answers=OK_ANSWERS), {"status": "ok"}, "not a dict",
-                       dict(base, status="ok", answers=OK_ANSWERS, latency_ms=float("nan"))):
+                       dict(base, status="ok", answers=OK_ANSWERS, latency_ms=float("nan")),
+                       # huge ints must not raise OverflowError (regression: Codex re-review)
+                       dict(base, status="ok", answers=OK_ANSWERS, latency_ms=10 ** 400),
+                       dict(base, status="ok", answers=OK_ANSWERS, input_tokens=10 ** 400),
+                       dict(base, status="http_error", code=10 ** 400),
+                       dict(base, status="ok", answers=dict(OK_ANSWERS, role=dict(OK_ANSWERS["role"], **{
+                           k: 10 ** 400 for k, v in OK_ANSWERS["role"].items() if k != "choice"})))):
             code, out = self.evaluate({"text": "ok"}, url=self._with(result))
             self.assertEqual((code, out["status"]), (200, "invalid_response"), result)
         code, out = self.evaluate({"text": "ok"}, url=self._with(dict(base, status="http_error", code=500,
@@ -553,10 +566,12 @@ class GatewayForward(Base):
         self.assertEqual(self.ext("dot", {"text": "ok"}), (503, {"error": "jev_unavailable"}))
 
     def test_ordinary_seat_token_as_gateway_token_rejected(self):
-        # JEV_GATEWAY_TOKEN misconfigured with a normal seat token: upstream answers as "muse"
+        # JEV_GATEWAY_TOKEN misconfigured with a normal seat token: upstream rejects the
+        # X-Jev-Seat claim with 401 before evaluating, quota or audit attribution
         self.gw.jev_token = self.muse
         self.assertEqual(self.ext("dot", {"text": "ok"}), (503, {"error": "jev_unavailable"}))
-        self.assertEqual(self.audit()[-1]["seat"], "muse")  # upstream did run, but nothing returned
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.audit(), [])
 
     def test_reserialized_compact_utf8_and_size(self):
         text = "日本語の報告" * 10

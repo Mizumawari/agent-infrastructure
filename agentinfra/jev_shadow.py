@@ -239,7 +239,20 @@ class RejectAudit:
 
 # ---------------------------------------------------------------- evaluator output
 
+# Upper bound for any integer the evaluator reports: huge ints would overflow float
+# conversion (math.isfinite) or int->str serialization; they are invalid_response.
+MAX_INT = 2 ** 63 - 1
+
+
+def _int(value):
+    if type(value) is not int or not -MAX_INT <= value <= MAX_INT:
+        raise ValueError
+    return value
+
+
 def _num(value, maximum=None):
+    if type(value) is int:
+        _int(value)
     if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
         raise ValueError
     if maximum is not None and value > maximum:
@@ -292,15 +305,13 @@ def sanitize_result(result):
             raise ValueError
         out["questions"] = list(q)
     if result.get("input_tokens") is not None:
-        if type(result["input_tokens"]) is not int or result["input_tokens"] < 0:
+        if _int(result["input_tokens"]) < 0:
             raise ValueError
         out["input_tokens"] = result["input_tokens"]
     if result.get("latency_ms") is not None:
         out["latency_ms"] = _num(result["latency_ms"])
     if result.get("code") is not None:
-        if type(result["code"]) is not int:
-            raise ValueError
-        out["code"] = result["code"]
+        out["code"] = _int(result["code"])
     return out
 
 
@@ -459,8 +470,10 @@ class Handler(BaseHTTPRequestHandler):
         """Authenticated seat, or None after replying 401.
 
         A token marked gateway=true is the gateway's own act-as credential: it is
-        not a seat itself and must name ext:<client> in X-Jev-Seat. For every
-        other token X-Jev-Seat is ignored, so it cannot be spoofed from outside.
+        not a seat itself and must name ext:<client> in X-Jev-Seat. Any other
+        token presented with X-Jev-Seat (even empty) is rejected with 401 before
+        evaluation, quota or audit attribution, so a delegation claim is never
+        silently re-attributed to the presenting seat.
         """
         found = authenticate(self.server.tokens(), self.headers.get("Authorization", ""))
         if found is None:
@@ -468,6 +481,9 @@ class Handler(BaseHTTPRequestHandler):
             return None
         seat, cfg = found
         if not cfg.get("gateway"):
+            if self.headers.get(SEAT_HEADER) is not None:
+                self.respond(401, {"error": "unauthorized"})
+                return None
             return seat
         claimed = self.headers.get(SEAT_HEADER, "")
         if not EXT_SEAT.fullmatch(claimed):
