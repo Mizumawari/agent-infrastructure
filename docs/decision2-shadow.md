@@ -1,7 +1,7 @@
 # Decision 2 shadow provider と共通判断基盤（設計＋初回成果物）
 
-状態区分: **設計＋評価器クライアント実装＋単体テストまで**。サービス配備・実API測定・正式採用は未実施。
-前提が揃うまで送信は無効（dry_run 既定）。Jev 単独でも Decision 2 単独でも、候補廃棄・正式採用・売買判断はしない（shadow のみ）。
+状態区分: **shadowサービス配備＋実API合成測定まで**（2026-12-18）。正式採用（自動振り分け・候補廃棄）は未実施。
+送信は `DECISION2_SHADOW_SEND=1` のときのみ有効。Jev 単独でも Decision 2 単独でも、候補廃棄・正式採用・売買判断はしない（shadow のみ）。
 
 ## 公式仕様（2026-12-18 照合、公式ページのみ）
 
@@ -23,16 +23,18 @@
   Paid は改善に使用しないが、不正監視の限定期間ログはある。
   https://aistudio.google.com/docs/terms
 
-## 現在の詰まり（2026-12-18 00:55 実測）
+## 実接続（2026-12-18 実測）
 
-- VPS `/etc/agent-infrastructure/gemini-decision.env`（600、root、98バイト、1行、
-  `GEMINI_API_KEY=` 形式）は存在するが、値は非ASCII文字と空白を含み API キー形式ではない
-  （プレースホルダ等の誤配置とみられる。値は未読・未記録）。
-- このため実接続試験は未実施。Tier（Free / Tier 1）も未確定。
-- 本人の次の一手: AI Studio で発行したキーを同ファイルへ
-  `GEMINI_API_KEY=<キー本体のみ、空白・引用符なし>` の1行で置き直し、600 を維持。
-  あわせて https://aistudio.google.com/projects の Billing Tier 列で
-  プロジェクト名と Tier 表示だけ共有（キー本体は共有しない）。
+- キーは VPS `/etc/agent-infrastructure/gemini-decision.env`（600）に着地、Billing Tier 1 は本人確認済み。
+  当初 HTTP 402（Prepay 残高枯渇）だったが、本人の課金後に解消。
+- 合成3件の実推論が全件 ok（model `gemini-decision-2`、204–254ms、入力77–146トークン）。
+- shadow サービス `decision2-shadow`（loopback 127.0.0.1:8768、`agentinfra/decision2_shadow.py`）:
+  席トークン（hashのみ）、席別10件/分、全体予算50件/日（永続カウンタ、全体200件/日の研究枠内数）、
+  監査 hash のみ、本文≤16KiB、抜粋≤4,000字、再試行なし。
+  `GET /health`、`POST /v1/decision2/evaluate`（Bearer、本文 `{"text","questions","ref"?}`）。
+  トークン発行/失効は `python3 -m agentinfra.decision2_shadow token create|revoke <seat>`。
+  ロールバック: `decision2-shadow.env` から `DECISION2_SHADOW_SEND=1` を消して再起動（送信停止）、
+  全停止は `systemctl disable --now decision2-shadow`。jev-shadow には影響しない。
 
 ## 共通判断基盤（provider 抽象化）の設計
 
@@ -70,7 +72,6 @@
 
 ## 次の段取り
 
-1. 本人が Prepay 残高を補充するか Postpay 連携へ切り替えるか判断（課金ゲート）。
-2. 合成≤5件の実接続試験（status / latency / tokens）。
-3. shadow サービス化（jev-shadow 同型の席トークン・上限・監査、送信は合成のみから）。
-4. PL-JEV-01 で Jev と同条件比較（Brier・誤判定相関・Anti-Convergence の固定予算対ランダム）。
+1. PL-JEV-01 で Jev と同条件比較（Brier・誤判定相関・Anti-Convergence の固定予算対ランダム）。
+2. 各席への接続展開（席トークン発行は必要になった席から、shadow のまま）。
+3. シャドー比較（100件/14日）を通るまで自動振り分け・候補廃棄には使わない。

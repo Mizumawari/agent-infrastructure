@@ -1,0 +1,42 @@
+[Unit]
+Description=Decision 2 shadow evaluation service (advisory only, loopback 127.0.0.1:8768)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Dedicated account (create once: useradd --system --no-create-home --shell /usr/sbin/nologin decision2shadow)
+User=decision2shadow
+Group=decision2shadow
+WorkingDirectory=/opt/agent-infrastructure
+StateDirectory=decision2-shadow
+StateDirectoryMode=0700
+UMask=0077
+Environment=PYTHONPATH=/opt/agent-infrastructure
+Environment=HOME=/var/lib/decision2-shadow
+Environment=DECISION2_SHADOW_TOKENS=/var/lib/decision2-shadow/decision2-tokens.json
+Environment=DECISION2_SHADOW_AUDIT=/var/lib/decision2-shadow/decision2-audit.jsonl
+Environment=DECISION2_SHADOW_STATE=/var/lib/decision2-shadow/decision2-budget.json
+Environment=DECISION2_SHADOW_DAILY_CAP=50
+# Key + enable file, root:root 0600; systemd reads it before dropping to
+# User=decision2shadow. Holds GEMINI_API_KEY and DECISION2_SHADOW_SEND=1.
+EnvironmentFile=-/etc/agent-infrastructure/gemini-decision.env
+EnvironmentFile=-/etc/agent-infrastructure/decision2-shadow.env
+ExecStart=/usr/bin/python3 -m agentinfra.decision2_shadow serve
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+MemoryMax=192M
+CPUQuota=25%
+TasksMax=32
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
