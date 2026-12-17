@@ -22,6 +22,7 @@ python3 -m unittest discover -s tests -v
 | `agentinfra/server.py` | HTTP API, sweeper, access log |
 | `agentinfra/client.py` | Client library, `run_worker`, heartbeat probes |
 | `agentinfra/chain.py` | Opt-in next-seat chain guard ([docs/signal-chain.md](docs/signal-chain.md)) |
+| `agentinfra/jev_shadow.py` | Loopback JEV shadow evaluation service, advisory only ([docs/jev-shadow.md](docs/jev-shadow.md)) |
 | `infra.py` | `serve` (default), `token`, `backup`, `prune`, `sweep` |
 | `client.py` | CLI for every API call |
 
