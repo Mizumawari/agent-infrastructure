@@ -88,7 +88,8 @@ class ExportRealTest(unittest.TestCase):
     def test_bundle_max_age_covers_cadence(self):
         import tempfile, os
         d = tempfile.mkdtemp()
-        open(os.path.join(d, "x.md"), "w").write("x")
+        with open(os.path.join(d, "x.md"), "w") as f:
+            f.write("x")
         bundle = er.build_bundle(CATALOG, ROWS, BOTS, FACT, "2026-12-10",
                                  [("docs", d)])
         self.assertEqual(set(bundle), {"catalog", "manifest", "experiments",

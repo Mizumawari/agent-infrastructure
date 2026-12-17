@@ -3,6 +3,7 @@ import sqlite3
 import stat
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -64,7 +65,8 @@ class ChainTests(unittest.TestCase):
         return ChainLedger(self.path, seat, clock=self.clock, **kw)
 
     def rows(self):
-        return sqlite3.connect(self.path).execute("SELECT * FROM chain").fetchall()
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("SELECT * FROM chain").fetchall()
 
     def test_publishes_exactly_one_with_chain_fields(self):
         c = ok_client()
