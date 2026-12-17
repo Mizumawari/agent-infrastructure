@@ -34,12 +34,16 @@ for f in "$RESULTS"/*.results.json; do
   chgrp learninglab "$f" 2>/dev/null || true
   chmod 640 "$f"
   # rclone config belongs to learninglab (0600); push as that user.
-  runuser -u learninglab -- env \
+  if runuser -u learninglab -- env \
     RCLONE_CONFIG=/var/lib/learning-lab/rclone.conf \
     XDG_CACHE_HOME=/var/lib/learning-lab/cache \
     rclone copyto "$f" "$REMOTE/inbox/jev-batch/$name" \
-      --timeout 60s --contimeout 30s --low-level-retries 3 || scan_rc=1
-  printf '%s' "$hash" > "$marker"
-  echo "jev-batch-relay: pushed inbox/jev-batch/$name"
+      --timeout 60s --contimeout 30s --low-level-retries 3; then
+    printf '%s' "$hash" > "$marker"
+    echo "jev-batch-relay: pushed inbox/jev-batch/$name"
+  else
+    scan_rc=1
+    echo "jev-batch-relay: upload failed for $name (will retry)" >&2
+  fi
 done
 exit "$scan_rc"

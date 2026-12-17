@@ -41,6 +41,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -62,8 +63,8 @@ ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 TRIPWIRE = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"\bbearer\s+[A-Za-z0-9._~+/=-]{16,}", re.I),
-    re.compile(r"(api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passwd|token|key)"
-               r"\s*[:=]\s*\S{8,}", re.I),
+    re.compile(r"[\"']?(api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passwd|token|key)"
+               r"[\"']?\s*[:=]\s*[\"']?\S{8,}", re.I),
     re.compile(r"\bjev_[A-Za-z0-9_-]{16,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
@@ -165,6 +166,8 @@ class State:
                               {"batch_id": batch_id, "items": {}})
         if not isinstance(doc.get("items"), dict):
             raise StateCorrupt(f"{batch_id}: items not an object")
+        if doc.get("batch_id") not in (None, batch_id):
+            raise StateCorrupt(f"{batch_id}: batch_id mismatch")
         return doc
 
     def save_batch(self, doc):
@@ -176,7 +179,10 @@ class State:
 
     def daily_used(self, day):
         doc = self._read_json(self.dir / "daily.json", {})
-        return int(doc.get(day, 0))
+        used = doc.get(day, 0)
+        if not isinstance(used, int) or isinstance(used, bool) or used < 0:
+            raise StateCorrupt("daily.json: bad counter")
+        return used
 
     def daily_add(self, day, n=1):
         p = self.dir / "daily.json"
@@ -297,15 +303,16 @@ def process(doc, *, state, evaluate, pace_seconds=DEFAULT_PACE_SECONDS,
             results["items"].append({"item_id": item_id, "status": "pending",
                                      "error": stopped})
             continue
-        day = datetime.fromtimestamp(clock(), timezone.utc).strftime("%Y-%m-%d")
         try:
+            if pace_seconds:
+                state.pace(pace_seconds, sleep, clock())
+            # Day is decided after pacing (pacing may cross midnight).
+            day = datetime.fromtimestamp(clock(), timezone.utc).strftime("%Y-%m-%d")
             if state.daily_used(day) >= daily_slice:
                 stopped = "daily_research_slice_exhausted"
                 results["items"].append({"item_id": item_id, "status": "pending",
                                          "error": stopped})
                 continue
-            if pace_seconds:
-                state.pace(pace_seconds, sleep, clock())
             # Reserve before calling: counter + in-flight marker persisted first,
             # so a crash cannot re-charge or replay.
             state.daily_add(day)
@@ -367,6 +374,15 @@ def process(doc, *, state, evaluate, pace_seconds=DEFAULT_PACE_SECONDS,
         results["stopped"] = stopped
     if results["totals"]["pending"] == 0 and "error" not in results:
         cache["final_results"] = results
+    else:
+        # Unchanged pending results must keep stable bytes (no re-upload churn).
+        sig = hashlib.sha256(json.dumps(
+            [results["items"], results.get("stopped")],
+            ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        if cache.get("last_signature") == sig and cache.get("last_results"):
+            return cache["last_results"]
+        cache["last_signature"] = sig
+        cache["last_results"] = results
     cache["items"] = done
     state.save_batch(cache)
     return results
@@ -423,11 +439,11 @@ def main(argv=None):
         else:
             out = Path(a.out_dir) / f"{results['batch_id']}.results.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out.with_suffix(".tmp")
-        tmp.write_text(json.dumps(results, ensure_ascii=False, indent=1),
-                       encoding="utf-8")
-        os.chmod(tmp, 0o640)
-        tmp.replace(out)
+        fd, tmp_name = tempfile.mkstemp(dir=out.parent, prefix=".jev-batch-")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(results, ensure_ascii=False, indent=1))
+        os.chmod(tmp_name, 0o640)
+        os.replace(tmp_name, out)
         print(json.dumps({"batch_id": results.get("batch_id"),
                           "totals": results.get("totals"),
                           "error": results.get("error"),
