@@ -376,6 +376,34 @@ class ReviewFixes(Base):
         self.assertEqual(errors, [])
         self.assertEqual(self.evaluate({"text": "ok"}, url=self.base_of(server))[0], 200)
 
+    def test_token_snapshot_aba_rotation(self):
+        # Regression (post-review 2026-12-17): the hashed bytes must be the parsed
+        # bytes. Simulate a read that hashes content A while the file already holds
+        # B=A+aba; after aba is revoked the file returns to A byte-for-byte, and a
+        # (hash(A), tokens(B)) snapshot would keep the revoked token alive.
+        server = self.make()
+        raw_a = self.tokens_path.read_bytes()
+        tok = create_token(self.tokens_path, "aba")
+        with mock.patch.object(Path, "read_bytes", return_value=raw_a):
+            self.assertEqual(set(server.tokens()), {"muse", "grok", "gateway"})
+        self.assertTrue(revoke_token(self.tokens_path, "aba"))
+        self.assertEqual(self.tokens_path.read_bytes(), raw_a)
+        self.assertNotIn("aba", server.tokens())
+        self.assertIsNone(jev_shadow.authenticate(server.tokens(), "Bearer " + tok))
+
+    def test_token_file_utf8_only(self):
+        # json.loads(bytes) auto-detects UTF-16/32 and accepts a BOM; the token
+        # file must stay UTF-8-only (fail closed) as under the old read_text().
+        server = self.make()
+        text = self.tokens_path.read_text()
+        for enc in ("utf-16", "utf-32", "utf-8-sig"):
+            self.tokens_path.write_bytes(text.encode(enc))
+            with self.assertRaises(ValueError, msg=enc):
+                load_tokens(self.tokens_path)
+            self.assertEqual(server.tokens(), {}, enc)
+        self.tokens_path.write_text(text)
+        self.assertEqual(set(server.tokens()), {"muse", "grok", "gateway"})
+
     def test_snapshot_is_single_tuple(self):
         server = self.make()
         server.tokens()
