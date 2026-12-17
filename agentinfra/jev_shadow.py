@@ -81,8 +81,10 @@ REQUIRED_ANSWERS = frozenset({"kind", "role", "review", "evidence"})
 # ---------------------------------------------------------------- tokens
 
 def parse_tokens(raw):
-    """Validate token-file bytes: {seat: {"sha256": hex, "scope": "jev", "gateway"?: bool}}."""
-    data = json.loads(raw)
+    """Validate token-file bytes: {seat: {"sha256": hex, "scope": "jev", "gateway"?: bool}}.
+    UTF-8 only: json.loads(bytes) would auto-detect UTF-16/32 and accept a BOM,
+    widening what authenticates beyond the previous read_text() behavior."""
+    data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict) or len(data) > 256:
         raise ValueError("invalid token file")
     seen = set()
