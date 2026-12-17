@@ -37,6 +37,12 @@ UPSTREAM_MAX = 512 * 1024
 PROXY_TOKEN_ENV = "GATEWAY_PROXY_TOKEN"
 SIGNAL_SEAT = "ext:"             # external seat = ext:<client>; internal seats can never collide with it
 
+# JEV shadow evaluation (advisory only): forwarded to the loopback jev-shadow service.
+JEV_MAX_BODY = 16 * 1024
+JEV_RPM = 10                    # evaluations per client per minute (gateway side; jev side limits again)
+JEV_TIMEOUT = 15                # evaluator itself stops at 10 s
+JEV_TOKEN_ENV = "JEV_GATEWAY_TOKEN"
+
 
 def _no_constants(x):
     raise ValueError("nonfinite")
@@ -60,6 +66,8 @@ def load_clients(path):
             raise ValueError("invalid signal permissions")
         if any(perm.values()) and name in ("admin", "topic"):
             raise ValueError("reserved client name")
+        if type(cfg.get("jev", False)) is not bool:
+            raise ValueError("invalid jev permission")
         seen.add(digest)
     return data
 
@@ -197,8 +205,13 @@ class Gateway(ThreadingHTTPServer):
 
     def __init__(self, address, root, clients, max_age=900, rpm=30, clients_path=None,
                  access_aud=None, require_access=False, max_concurrency=8, unauth_rpm=60,
-                 max_age_cap=DEFAULT_MAX_AGE_CAP, internal_url=None, proxy_token=None, signal_rpm=SIGNAL_RPM):
+                 max_age_cap=DEFAULT_MAX_AGE_CAP, internal_url=None, proxy_token=None, signal_rpm=SIGNAL_RPM,
+                 jev_url=None, jev_token=None, jev_rpm=JEV_RPM):
         super().__init__(address, Handler)
+        # JEV shadow evaluation is forwarded with a gateway act-as token held only in memory.
+        self.jev_url = jev_url.rstrip("/") if jev_url and jev_token else None
+        self.jev_token = jev_token
+        self.jev_rates = RateLimiter(min(jev_rpm, JEV_RPM))
         # Signals are proxied to the internal API with a proxy-scope token held only in memory.
         self.internal_url = internal_url.rstrip("/") if internal_url and proxy_token else None
         self.proxy_token = proxy_token
@@ -355,6 +368,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.respond(405, {"error": "method_not_allowed"}, auth[1], "signals")
                 ack = self.path.split("?", 1)[0] == "/v1/signals/ack"
                 return self._signals(auth[0][auth[1]], auth[1], "POST", ack=ack)
+            if self.path.split("?", 1)[0] == "/v1/jev/evaluate":
+                auth = self._auth()
+                if auth is None:
+                    return
+                if self.command != "POST":
+                    return self.respond(405, {"error": "method_not_allowed"}, auth[1], "jev")
+                return self._jev(auth[0][auth[1]], auth[1])
             # Other write methods are never authenticated, so they share the unauthenticated budget.
             if not self.server.unauth.permit("-"):
                 return self.respond(429, {"error": "rate_limited"})
@@ -446,6 +466,59 @@ class Handler(BaseHTTPRequestHandler):
         # Upstream 401/5xx or garbage means our own wiring is broken; do not leak its detail.
         return 503, {"error": "signals_unavailable"}
 
+    def _jev(self, cfg, name):
+        """Forward one shadow evaluation as seat ext:<client>. Advisory only; nothing is dispatched."""
+        if cfg.get("jev") is not True:
+            return self.respond(403, {"error": "forbidden"}, name, "jev")
+        if not self.server.jev_url:
+            return self.respond(503, {"error": "jev_unavailable"}, name, "jev")
+        if self.headers.get("Transfer-Encoding"):
+            return self.respond(400, {"error": "invalid_request"}, name, "jev")
+        try:
+            size = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return self.respond(400, {"error": "invalid_request"}, name, "jev")
+        if size > JEV_MAX_BODY:
+            return self.respond(413, {"error": "too_large"}, name, "jev")
+        if size < 1:
+            return self.respond(400, {"error": "invalid_request"}, name, "jev")
+        if not self.server.jev_rates.permit(name):
+            return self.respond(429, {"error": "rate_limited"}, name, "jev")
+        try:
+            body = json.loads(self.rfile.read(size), parse_constant=_no_constants)
+            if not isinstance(body, dict):
+                raise ValueError("object expected")
+            data = json.dumps(body, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return self.respond(400, {"error": "invalid_request"}, name, "jev")
+        if len(data) > JEV_MAX_BODY:  # re-encoded size is what upstream checks
+            return self.respond(413, {"error": "too_large"}, name, "jev")
+        # Headers are built here from scratch: a client-sent X-Jev-Seat never reaches upstream.
+        req = urllib.request.Request(self.server.jev_url + "/v1/jev/evaluate", data=data, method="POST", headers={
+            "Authorization": "Bearer " + self.server.jev_token, "X-Jev-Seat": SIGNAL_SEAT + name,
+            "Content-Type": "application/json"})
+        try:
+            with self.server.opener.open(req, timeout=JEV_TIMEOUT) as r:
+                code, raw = r.status, r.read(UPSTREAM_MAX + 1)
+        except urllib.error.HTTPError as e:
+            code, raw = e.code, e.read(UPSTREAM_MAX + 1)
+        except (OSError, ValueError):
+            return self.respond(503, {"error": "jev_unavailable"}, name, "jev")
+        try:
+            out = json.loads(raw) if len(raw) <= UPSTREAM_MAX else None
+        except ValueError:
+            out = None
+        if code == 200 and isinstance(out, dict):
+            # A seat other than ours means JEV_GATEWAY_TOKEN is an ordinary seat token, not
+            # the act-as token: refuse rather than return another seat's attribution.
+            if out.get("seat") != SIGNAL_SEAT + name:
+                return self.respond(503, {"error": "jev_unavailable"}, name, "jev")
+            return self.respond(200, out, name, "jev")
+        if code in (413, 429) and isinstance(out, dict) and isinstance(out.get("error"), str):
+            return self.respond(code, {"error": out["error"][:200]}, name, "jev")
+        # Upstream 401/5xx means our own wiring is broken; do not leak detail.
+        return self.respond(503, {"error": "jev_unavailable"}, name, "jev")
+
     do_PUT = do_PATCH = do_DELETE = do_POST
 
 
@@ -470,10 +543,18 @@ def main(argv=None):
     p.add_argument("--internal-url", help="internal API base (e.g. http://127.0.0.1:8765); enables /v1/signals. "
                    f"The proxy-scope token is read from ${PROXY_TOKEN_ENV}, never from arguments")
     p.add_argument("--signal-rpm", type=int, default=SIGNAL_RPM, help="signal publishes per client per minute")
+    p.add_argument("--jev-url", help="loopback jev-shadow base (e.g. http://127.0.0.1:8767); enables "
+                   f"/v1/jev/evaluate. The act-as token is read from ${JEV_TOKEN_ENV}, never from arguments")
+    p.add_argument("--jev-rpm", type=int, default=JEV_RPM, help=f"JEV evaluations per client per minute (<= {JEV_RPM})")
     a = p.parse_args(argv)
     proxy_token = os.environ.get(PROXY_TOKEN_ENV, "")
     if a.internal_url and (not a.internal_url.startswith(("http://", "https://")) or len(proxy_token) < 32):
         p.error(f"--internal-url needs an http(s) URL and ${PROXY_TOKEN_ENV} (>= 32 chars)")
+    jev_token = os.environ.get(JEV_TOKEN_ENV, "")
+    if a.jev_url and (not a.jev_url.startswith("http://127.0.0.1:") or len(jev_token) < 32):
+        p.error(f"--jev-url needs a http://127.0.0.1:<port> URL and ${JEV_TOKEN_ENV} (>= 32 chars)")
+    if not 1 <= a.jev_rpm <= JEV_RPM:
+        p.error("invalid limits")
     if not 1 <= a.signal_rpm <= 60:
         p.error("invalid limits")
     if not 1 <= a.max_age <= a.max_age_cap <= 30 * 86400 or not 1 <= a.rpm <= 120 or not 1 <= a.unauth_rpm <= 600:
@@ -489,9 +570,9 @@ def main(argv=None):
     require_access = access_mode == "require" or a.require_access or bool(a.access_aud)
     server = Gateway(("127.0.0.1", a.port), a.root, load_clients(a.clients), a.max_age, a.rpm, a.clients,
                      a.access_aud, require_access, a.max_concurrency, a.unauth_rpm, a.max_age_cap,
-                     a.internal_url, proxy_token, a.signal_rpm)
+                     a.internal_url, proxy_token, a.signal_rpm, a.jev_url, jev_token, a.jev_rpm)
     print(json.dumps({"access_mode": "require" if require_access else "off", "port": a.port,
-                      "signals": bool(server.internal_url)}), flush=True)
+                      "signals": bool(server.internal_url), "jev": bool(server.jev_url)}), flush=True)
 
     def reload(*_):
         try:
