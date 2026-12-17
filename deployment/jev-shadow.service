@@ -12,6 +12,9 @@ StateDirectory=jev-shadow
 StateDirectoryMode=0700
 UMask=0077
 Environment=PYTHONPATH=/opt/agent-infrastructure:/opt/JEV/src
+# jev_runtime config stats ~/.jev/.env at import; jevshadow has no home and
+# ProtectHome=true blocks /home, so point HOME at the writable state dir.
+Environment=HOME=/var/lib/jev-shadow
 Environment=JEV_SHADOW_TOKENS=/var/lib/jev-shadow/jev-tokens.json
 Environment=JEV_SHADOW_AUDIT=/var/lib/jev-shadow/jev-audit.jsonl
 # Optional key/enable file, root:root 0600. systemd (PID 1, as root) reads it before
