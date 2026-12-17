@@ -1,0 +1,15 @@
+[Unit]
+Description=Jev batch relay for Gemini (Drive mirror -> jev-shadow -> Drive inbox, shadow only)
+After=network-online.target jev-shadow.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/agent-infrastructure
+ExecStart=/bin/sh /opt/agent-infrastructure/deployment/jev-batch-relay.sh
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/jev-batch
+TimeoutStartSec=15min
