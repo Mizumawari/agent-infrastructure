@@ -37,7 +37,7 @@
 | code | 意味 |
 |---|---|
 | 200 | 評価した（または評価前に弾いた）。結果は `status` で区別: `dry_run` / `missing_key` / `ok` / `blocked` / `http_error` / `timeout` / `transport_error` / `transport_config_error` / `invalid_response` / `invalid_request`（JSON 不正・`ref` 不正・Content-Length なし） |
-| 401 | 認証失敗（トークン不正、gateway トークンで `X-Jev-Seat` が不正・欠落） |
+| 401 | 認証失敗（トークン不正、gateway トークンで `X-Jev-Seat` が不正・欠落、通常の席トークンに `X-Jev-Seat` が付いている） |
 | 413 | 本文 > 16 KiB（Content-Length で読む前に判定） |
 | 429 | `rate_limited`（席ごと/分）、`daily_cap`（全体/日）、`busy`（同時4件超） |
 
@@ -71,7 +71,7 @@ printf 'header = "Authorization: Bearer %s"\n' "$GATEWAY_TOKEN" |
 
 - jev 側のトークンファイルに `--gateway` 付きのトークン（例: 席名 `gateway`）を1つ作り、平文を gateway の環境ファイルにだけ置く。
 - gateway は clients.json で認証・`"jev": true` を確認し、そのトークン＋`X-Jev-Seat: ext:<client>` で 127.0.0.1:8767 に転送する。転送ヘッダは gateway が毎回組み立てるので、外部クライアントが送った `X-Jev-Seat` は上流に届かない。
-- jev 側は **`gateway: true` のトークンで認証された場合だけ** `X-Jev-Seat` を読む。その値は `ext:[a-z][a-z0-9-]{0,63}` に限る（内部席名・`ext:x:sub` 等は 401）。gateway トークンでヘッダが無い場合も 401（gateway トークン自体は席ではない）。通常の席トークンが `X-Jev-Seat` を付けても無視され、席は自分のまま。
+- jev 側は **`gateway: true` のトークンで認証された場合だけ** `X-Jev-Seat` を読む。その値は `ext:[a-z][a-z0-9-]{0,63}` に限る（内部席名・`ext:x:sub` 等は 401）。gateway トークンでヘッダが無い場合も 401（gateway トークン自体は席ではない）。通常の席トークンが `X-Jev-Seat` を付けた場合（空値を含む）は、評価・クォータ消費・監査の席帰属より前に 401 で拒否する（委任の主張を黙って自席に付け替えない）。
 - 上流の応答の `seat` が期待する `ext:<client>` と一致しなければ 503 `jev_unavailable`（`JEV_GATEWAY_TOKEN` に通常の席トークンを誤設定した場合、別席名義の結果を返さない）。
 - 席名の `ext:` 接頭辞は gateway 委譲専用に予約。直接トークンの席名には使えない（作成時に拒否、ファイルに混入していれば読み込み失敗＝誰も認証されない）。
 - jev 用トークンは合図 API のトークンとは別ファイル・別 scope（`"scope": "jev"`）。合図トークンや gateway の proxy トークンは使えない。
