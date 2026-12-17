@@ -51,6 +51,10 @@ Gemini ──配置──▶ Drive Learning-Lab/hypotheses/jev-batch/<batch_id>.
 input_tokens`（または `error`）、合計 `totals`、shadow 注記。
 本文は返さない（item_id と判定だけ）。
 `status: pending` は上限・一過性障害で未処理（翌日・次回に自動再開）。
+確定結果としてキャッシュするのは `ok` / `blocked` / `invalid_response` /
+`invalid_request` / `too_large` と上流の 4xx（408・429 を除く）だけ。
+`dry_run`・`missing_key`・設定／認証の失敗・上流 5xx などは評価されていない
+ので `pending` に戻し、その回を止める（バッチは確定させない）。
 `stopped` に停止理由（`daily_research_slice_exhausted` /
 `invalid_rate_over_10pct` / 一過性 status）。
 
