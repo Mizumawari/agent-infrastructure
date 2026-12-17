@@ -364,16 +364,19 @@ class JevShadow(ThreadingHTTPServer):
             self.connections.release()
 
     def tokens(self):
-        """Token file re-read on change (mtime/size/inode), so create/revoke need no restart.
-        stat, load and publish run under one lock and the (sig, tokens) pair is swapped as a
-        single snapshot. An unreadable or invalid file authenticates nobody (fail closed)."""
+        """Token file re-read on change, so create/revoke need no restart. The change
+        signature is a hash of the file bytes: atomic replace can reuse an inode with
+        the same size inside one mtime tick, which a stat-based signature would miss
+        and keep a revoked token alive. Read, parse and publish run under one lock
+        and the (sig, tokens) pair is swapped as a single snapshot. An unreadable or
+        invalid file authenticates nobody (fail closed)."""
         with self.tokens_lock:
             try:
-                st = os.stat(self.tokens_path)
-                sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+                raw = Path(self.tokens_path).read_bytes()
             except OSError:
                 self._token_snapshot = (None, {})
                 return {}
+            sig = hashlib.sha256(raw).hexdigest()
             if sig != self._token_snapshot[0]:
                 try:
                     tokens = load_tokens(self.tokens_path)

@@ -187,7 +187,7 @@ class Service(Base):
         self.assertEqual(self.fake.calls, [])
 
     def test_seat_rate_limit_429(self):
-        server = self.make(rpm=2)
+        server = self.make(rpm=2, clock=lambda: 1_800_000_000.0)
         url = self.base_of(server)
         codes = [self.evaluate({"text": "ok"}, url=url)[0] for _ in range(3)]
         self.assertEqual(codes, [200, 200, 429])
@@ -358,6 +358,7 @@ class ReviewFixes(Base):
                         assert len(cfg["sha256"]) == 64 and cfg["scope"] == "jev", seat
                 except Exception as e:  # noqa: BLE001
                     errors.append(e)
+                time.sleep(0.001)
         threads = [threading.Thread(target=reader) for _ in range(4)]
         for t in threads:
             t.start()
@@ -432,6 +433,8 @@ class ReviewFixes(Base):
         self.assertEqual(self.evaluate({"text": "ok"}, url=url)[0], 200)
 
     def test_rejection_records_bounded(self):
+        self.jev = self.make(clock=lambda: 1_800_000_000.0)
+        self.url = self.base_of(self.jev)
         for _ in range(12):
             self.assertEqual(self.evaluate({"text": "x" * (17 * 1024)})[0], 413)
         recs = [r for r in self.audit() if r["seat"] == "muse"]
@@ -466,7 +469,10 @@ class ReviewFixes(Base):
         url = self.base_of(server)
         held = [socket.create_connection(server.server_address) for _ in range(2)]
         self.addCleanup(lambda: [s.close() for s in held])
-        time.sleep(0.2)
+        deadline = time.monotonic() + 5
+        while server.connections._value > 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(server.connections._value, 0)
         extra = socket.create_connection(server.server_address)
         extra.settimeout(3)
         extra.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -478,7 +484,10 @@ class ReviewFixes(Base):
         self.assertEqual(data, b"")  # closed before a handler thread was spawned
         for s in held:
             s.close()
-        time.sleep(0.2)
+        deadline = time.monotonic() + 5
+        while server.connections._value < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(server.connections._value, 2)
         self.assertEqual(call(url, "/health")[0], 200)
 
     # 8. ext: reserved for gateway delegation
@@ -524,7 +533,8 @@ class GatewayForward(Base):
             "legacy": {"sha256": hashlib.sha256(self.ctoken["legacy"].encode()).hexdigest(), "exports": []},
         }
         self.gw = Gateway(("127.0.0.1", 0), Path(self.tmp.name), clients, rpm=100,
-                          jev_url=self.url, jev_token=self.gwtoken, jev_rpm=3)
+                          jev_url=self.url, jev_token=self.gwtoken, jev_rpm=3,
+                          clock=lambda: 1_800_000_000.0)
         self.start(self.gw)
         self.gurl = self.base_of(self.gw)
 
