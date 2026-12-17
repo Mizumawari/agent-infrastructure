@@ -80,12 +80,9 @@ REQUIRED_ANSWERS = frozenset({"kind", "role", "review", "evidence"})
 
 # ---------------------------------------------------------------- tokens
 
-def load_tokens(path):
-    """{seat: {"sha256": hex, "scope": "jev", "gateway"?: bool}} — hashes only."""
-    try:
-        data = json.loads(Path(path).read_text())
-    except FileNotFoundError:
-        return {}
+def parse_tokens(raw):
+    """Validate token-file bytes: {seat: {"sha256": hex, "scope": "jev", "gateway"?: bool}}."""
+    data = json.loads(raw)
     if not isinstance(data, dict) or len(data) > 256:
         raise ValueError("invalid token file")
     seen = set()
@@ -96,6 +93,15 @@ def load_tokens(path):
             raise ValueError("invalid token entry")
         seen.add(cfg["sha256"])
     return data
+
+
+def load_tokens(path):
+    """{seat: {"sha256": hex, "scope": "jev", "gateway"?: bool}} — hashes only."""
+    try:
+        raw = Path(path).read_bytes()
+    except FileNotFoundError:
+        return {}
+    return parse_tokens(raw)
 
 
 def write_tokens(path, data):
@@ -367,7 +373,9 @@ class JevShadow(ThreadingHTTPServer):
         """Token file re-read on change, so create/revoke need no restart. The change
         signature is a hash of the file bytes: atomic replace can reuse an inode with
         the same size inside one mtime tick, which a stat-based signature would miss
-        and keep a revoked token alive. Read, parse and publish run under one lock
+        and keep a revoked token alive. The hashed bytes are the parsed bytes (a
+        re-read could pair hash(A) with tokens(B), and an A->B->A rotation would then
+        keep B's revoked token alive). Read, parse and publish run under one lock
         and the (sig, tokens) pair is swapped as a single snapshot. An unreadable or
         invalid file authenticates nobody (fail closed)."""
         with self.tokens_lock:
@@ -379,8 +387,8 @@ class JevShadow(ThreadingHTTPServer):
             sig = hashlib.sha256(raw).hexdigest()
             if sig != self._token_snapshot[0]:
                 try:
-                    tokens = load_tokens(self.tokens_path)
-                except (OSError, ValueError):
+                    tokens = parse_tokens(raw)
+                except ValueError:
                     tokens = {}
                 self._token_snapshot = (sig, tokens)
             return self._token_snapshot[1]

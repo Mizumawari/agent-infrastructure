@@ -376,6 +376,21 @@ class ReviewFixes(Base):
         self.assertEqual(errors, [])
         self.assertEqual(self.evaluate({"text": "ok"}, url=self.base_of(server))[0], 200)
 
+    def test_token_snapshot_aba_rotation(self):
+        # Regression (post-review 2026-12-17): the hashed bytes must be the parsed
+        # bytes. Simulate a read that hashes content A while the file already holds
+        # B=A+aba; after aba is revoked the file returns to A byte-for-byte, and a
+        # (hash(A), tokens(B)) snapshot would keep the revoked token alive.
+        server = self.make()
+        raw_a = self.tokens_path.read_bytes()
+        tok = create_token(self.tokens_path, "aba")
+        with mock.patch.object(Path, "read_bytes", return_value=raw_a):
+            server.tokens()
+        self.assertTrue(revoke_token(self.tokens_path, "aba"))
+        self.assertEqual(self.tokens_path.read_bytes(), raw_a)
+        self.assertNotIn("aba", server.tokens())
+        self.assertIsNone(jev_shadow.authenticate(server.tokens(), "Bearer " + tok))
+
     def test_snapshot_is_single_tuple(self):
         server = self.make()
         server.tokens()
