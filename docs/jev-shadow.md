@@ -14,7 +14,7 @@
               clients.json "jev":true │  + X-Jev-Seat: ext:<client>           ├─ /var/lib/jev-shadow/jev-tokens.json (ハッシュのみ, 0600)
                                       └─ 10/分/client, 本文≤16KiB             └─ /var/lib/jev-shadow/jev-audit.jsonl (本文・ref 平文なし, 0600)
 
- grok ── tailnet 公開は phase 2（未実施）。現状は到達経路なし。
+ grok ──HTTPS(tailnet Serve :8445, /v1/jev/evaluate のみ)──▶ jev-shadow
 ```
 
 - コード: `agentinfra/jev_shadow.py`（stdlib のみ）、gateway 拡張は `agentinfra/gateway.py` の `/v1/jev/evaluate`。
@@ -65,7 +65,13 @@ printf 'header = "Authorization: Bearer %s"\n' "$GATEWAY_TOKEN" |
     -d '{"text":"...","ref":"dot-check-1"}'
 ```
 
-**grok** — tailnet への公開は phase 2 で、**未実施**。現状 grok からの到達経路はない（トークンも発行しない）。
+**grok（tailnet Serve 経由、2026-12-17 本人承認で実施）** — `https://vm-25070072-d8.taile835ad.ts.net:8445/v1/jev/evaluate` へ Grok 席 Bearer トークンで呼ぶ。Serve マウントはこのパスのみ（`/health`・`/` は 404）、tailnet 限定で Funnel は使わない。トークン平文の受け渡しは本人が Grok 席の入力欄へ入れる既存方式。無認証は 401。
+```sh
+printf 'header = "Authorization: Bearer %s"\n' "$JEV_TOKEN" |
+  curl -sS -K - -X POST https://vm-25070072-d8.taile835ad.ts.net:8445/v1/jev/evaluate \
+    -H 'Content-Type: application/json' \
+    -d '{"text":"...","ref":"grok-check-1"}'
+```
 
 ## gateway の act-as（席名の受け渡し）
 
@@ -155,6 +161,6 @@ curl -sS --noproxy '*' http://127.0.0.1:8767/health   # send_enabled / key_prese
 ## ロールバック
 
 1. 送信だけ止める: `jev.env` から `JEV_SHADOW_SEND=1` を消して `systemctl restart jev-shadow`。
-2. 外部経路を止める: gateway の jev drop-in を外して restart（または clients.json の `"jev"` を false にして `systemctl reload agent-data-gateway`）。
+2. 外部経路を止める: gateway の jev drop-in を外して restart（または clients.json の `"jev"` を false にして `systemctl reload agent-data-gateway`）。Grok 経路は `tailscale serve --https=8445 off`（変更前設定バックアップ: VPS `/root/jev-serve-backup/`）。
 3. 全停止: `systemctl disable --now jev-shadow`。他のサービス（内部 API、gateway の exports/signals）には影響しない。
 4. トークン失効: `token revoke <seat>`（即時反映）。監査ログは証跡として残す。
