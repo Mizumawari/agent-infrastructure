@@ -240,12 +240,14 @@ class SignalsHTTP(unittest.TestCase):
         self.proxy = self.store.create_token("gw", ["proxy"])
         self.plain = self.store.create_token("muse", ["signal", "subscribe"])
         self.tokens = {n: n[0] * 40 for n in ("dot", "reader", "writer", "none")}
+        self.tokens["awai"] = "q" * 40
         perms = {"dot": {"publish": True, "subscribe": True}, "reader": {"subscribe": True},
-                 "writer": {"publish": True}, "none": {}}
+                 "writer": {"publish": True}, "none": {},
+                 "awai": {"publish": True, "subscribe": True}}
         clients = {n: {"sha256": hashlib.sha256(t.encode()).hexdigest(), "exports": [], "signals": perms[n]}
                    for n, t in self.tokens.items()}
         self.gw = Gateway(("127.0.0.1", 0), root, clients, rpm=100, internal_url=self.iurl,
-                          proxy_token=self.proxy, signal_rpm=5)
+                          proxy_token=self.proxy, signal_rpm=5, flag_seats=("awai",))
         self.start(self.gw)
         self.base = f"http://127.0.0.1:{self.gw.server_address[1]}"
 
@@ -279,6 +281,24 @@ class SignalsHTTP(unittest.TestCase):
         self.assertEqual(self.ext(None)[0], 401)
         self.assertEqual(self.ext(self.proxy)[0], 401)  # the internal token is not a client credential
         self.assertEqual(self.store.status()["signals"]["published"], 0)
+
+    def test_flag_unauthenticated_seq_only(self):
+        # No signals yet: seq 0, and only the seq field is exposed.
+        self.assertEqual(self.call(self.base, "/v1/flag/awai", None), (200, {"seq": 0}))
+        # A signal to another seat does not move the flag.
+        self.assertEqual(self.ext("dot", body=self.sig("f1", to="muse"))[0], 200)
+        self.gw.flag_cache.clear()
+        self.assertEqual(self.call(self.base, "/v1/flag/awai", None), (200, {"seq": 0}))
+        # A signal to ext:awai moves it to that seq.
+        code, out = self.ext("dot", body=self.sig("f2", to="ext:awai"))
+        self.assertEqual(code, 200)
+        self.gw.flag_cache.clear()
+        self.assertEqual(self.call(self.base, "/v1/flag/awai", None), (200, {"seq": out["seq"]}))
+        # Unconfigured seats and query shaping are refused; auth endpoints unchanged.
+        self.assertEqual(self.call(self.base, "/v1/flag/dot", None)[0], 404)
+        self.assertEqual(self.call(self.base, "/v1/flag/awai?after=0", None)[0], 404)
+        self.assertEqual(self.call(self.base, "/health", None)[0], 401)
+        self.assertEqual(self.ext(None)[0], 401)
 
     def test_external_new_fields_and_all(self):
         ok = self.sig("x1", to=["muse", "codex"], requested_action="review", context_ref="repo#1",

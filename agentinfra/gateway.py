@@ -43,6 +43,15 @@ JEV_RPM = 10                    # evaluations per client per minute (gateway sid
 JEV_TIMEOUT = 15                # evaluator itself stops at 10 s
 JEV_TOKEN_ENV = "JEV_GATEWAY_TOKEN"
 
+# Unauthenticated wake flag: GET /v1/flag/<seat> returns only the latest seq
+# visible to that external seat, so a credential-free hook script can detect
+# new signals and wake its agent. No content, sender, or subject is exposed;
+# the existence/timing of signals for a configured seat is public by design.
+# Seats are opt-in via --flag-seat; unconfigured seats get 404.
+FLAG_RPM = 30                   # flag reads per minute, one shared bucket
+FLAG_CACHE_S = 5                # upstream results are cached this long
+FLAG_MAX_PAGES = 20             # upstream pages scanned per flag read
+
 
 def _no_constants(x):
     raise ValueError("nonfinite")
@@ -207,7 +216,8 @@ class Gateway(ThreadingHTTPServer):
     def __init__(self, address, root, clients, max_age=900, rpm=30, clients_path=None,
                  access_aud=None, require_access=False, max_concurrency=8, unauth_rpm=60,
                  max_age_cap=DEFAULT_MAX_AGE_CAP, internal_url=None, proxy_token=None, signal_rpm=SIGNAL_RPM,
-                 jev_url=None, jev_token=None, jev_rpm=JEV_RPM, clock=time.monotonic):
+                 jev_url=None, jev_token=None, jev_rpm=JEV_RPM, flag_seats=(), flag_rpm=FLAG_RPM,
+                 clock=time.monotonic):
         super().__init__(address, Handler)
         # JEV shadow evaluation is forwarded with a gateway act-as token held only in memory.
         self.jev_url = jev_url.rstrip("/") if jev_url and jev_token else None
@@ -217,6 +227,10 @@ class Gateway(ThreadingHTTPServer):
         self.internal_url = internal_url.rstrip("/") if internal_url and proxy_token else None
         self.proxy_token = proxy_token
         self.signal_rates = RateLimiter(signal_rpm, clock)
+        self.flag_seats = frozenset(flag_seats)
+        self.flag_rates = RateLimiter(flag_rpm, clock)
+        self.flag_cache = {}    # seat -> (monotonic expiry, seq)
+        self.flag_lock = threading.Lock()
         self.pollers = threading.BoundedSemaphore(SIGNAL_POLLERS)
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
         self.root, self.clients, self.max_age, self.max_age_cap = root, clients, max_age, max_age_cap
@@ -332,6 +346,9 @@ class Handler(BaseHTTPRequestHandler):
         return clients, name
 
     def _get(self):
+        path = self.path.split("?", 1)[0]
+        if path.startswith("/v1/flag/"):
+            return self._flag(path[len("/v1/flag/"):])
         auth = self._auth()
         if auth is None:
             return
@@ -382,6 +399,48 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(405, {"error": "read_only"})
         finally:
             self.server.slots.release()
+
+    def _flag(self, seat):
+        """Unauthenticated wake flag for one configured external seat.
+
+        Returns {"seq": <int>} only: the latest seq visible to ext:<seat>.
+        The hook that polls this holds no credential, so nothing else may
+        leak here — no content, sender, type, or counts. Query parameters
+        are refused so the response cannot be shaped by the caller.
+        """
+        if seat not in self.server.flag_seats or "?" in self.path:
+            return self.respond(404, {"error": "not_found"}, "-", "flag")
+        if not self.server.flag_rates.permit("-"):
+            return self.respond(429, {"error": "rate_limited"}, "-", "flag")
+        cfg = self.server.clients.get(seat)
+        if not self.server.internal_url or not cfg or not cfg.get("signals", {}).get("subscribe"):
+            return self.respond(503, {"error": "flag_unavailable"}, "-", "flag")
+        now = time.monotonic()
+        with self.server.flag_lock:
+            cached = self.server.flag_cache.get(seat)
+            if cached and cached[0] > now:
+                return self.respond(200, {"seq": cached[1]}, "-", "flag")
+        seq, after = 0, 0
+        for _ in range(FLAG_MAX_PAGES):
+            code, out = self._upstream("GET", "", {"after": after, "limit": SIGNAL_MAX_LIMIT},
+                                       None, seat, "subscribe", 5)
+            rows = out.get("signals") if code == 200 and isinstance(out, dict) else None
+            if not isinstance(rows, list) or any(
+                    not isinstance(r, dict) or type(r.get("seq")) is not int for r in rows):
+                return self.respond(503, {"error": "flag_unavailable"}, "-", "flag")
+            if rows:
+                seq = max(seq, rows[-1]["seq"])
+            if len(rows) < SIGNAL_MAX_LIMIT:
+                break
+            after = rows[-1]["seq"]
+        else:
+            # More visible signals than we scan: the flag still only moves
+            # forward, but report unavailable rather than a stale seq that
+            # could hide newer signals from the hook forever.
+            return self.respond(503, {"error": "flag_unavailable"}, "-", "flag")
+        with self.server.flag_lock:
+            self.server.flag_cache[seat] = (time.monotonic() + FLAG_CACHE_S, seq)
+        return self.respond(200, {"seq": seq}, "-", "flag")
 
     def _signals(self, cfg, name, method, ack=False):
         """External signal API: authorize here, validate, then proxy to the internal API."""
@@ -547,6 +606,9 @@ def main(argv=None):
     p.add_argument("--jev-url", help="loopback jev-shadow base (e.g. http://127.0.0.1:8767); enables "
                    f"/v1/jev/evaluate. The act-as token is read from ${JEV_TOKEN_ENV}, never from arguments")
     p.add_argument("--jev-rpm", type=int, default=JEV_RPM, help=f"JEV evaluations per client per minute (<= {JEV_RPM})")
+    p.add_argument("--flag-seat", action="append", default=[],
+                   help="external client name whose latest visible signal seq is exposed unauthenticated "
+                        "at GET /v1/flag/<seat> for credential-free wake hooks (repeatable)")
     a = p.parse_args(argv)
     proxy_token = os.environ.get(PROXY_TOKEN_ENV, "")
     if a.internal_url and (not a.internal_url.startswith(("http://", "https://")) or len(proxy_token) < 32):
@@ -558,6 +620,9 @@ def main(argv=None):
         p.error("invalid limits")
     if not 1 <= a.signal_rpm <= 60:
         p.error("invalid limits")
+    if len(a.flag_seat) > 8 or len(set(a.flag_seat)) != len(a.flag_seat) or \
+            any(not NAME.fullmatch(s) for s in a.flag_seat):
+        p.error("invalid --flag-seat")
     if not 1 <= a.max_age <= a.max_age_cap <= 30 * 86400 or not 1 <= a.rpm <= 120 or not 1 <= a.unauth_rpm <= 600:
         p.error("invalid limits")
     modes = set(a.access_mode or [])
@@ -571,7 +636,8 @@ def main(argv=None):
     require_access = access_mode == "require" or a.require_access or bool(a.access_aud)
     server = Gateway(("127.0.0.1", a.port), a.root, load_clients(a.clients), a.max_age, a.rpm, a.clients,
                      a.access_aud, require_access, a.max_concurrency, a.unauth_rpm, a.max_age_cap,
-                     a.internal_url, proxy_token, a.signal_rpm, a.jev_url, jev_token, a.jev_rpm)
+                     a.internal_url, proxy_token, a.signal_rpm, a.jev_url, jev_token, a.jev_rpm,
+                     flag_seats=a.flag_seat)
     print(json.dumps({"access_mode": "require" if require_access else "off", "port": a.port,
                       "signals": bool(server.internal_url), "jev": bool(server.jev_url)}), flush=True)
 
