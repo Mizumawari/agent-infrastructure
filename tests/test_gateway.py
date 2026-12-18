@@ -13,7 +13,7 @@ import urllib.request
 from contextlib import closing
 from pathlib import Path
 
-from agentinfra.gateway import (MAX_BYTES, Gateway, Handler, access_claims, authenticate, load_clients, main, read_export,
+from agentinfra.gateway import (FLAG_RPM, MAX_BYTES, Gateway, Handler, access_claims, authenticate, load_clients, main, read_export,
                                 signal_query)
 from agentinfra.server import Server
 from agentinfra.store import Principal, Store
@@ -299,6 +299,19 @@ class SignalsHTTP(unittest.TestCase):
         self.assertEqual(self.call(self.base, "/v1/flag/awai?after=0", None)[0], 404)
         self.assertEqual(self.call(self.base, "/health", None)[0], 401)
         self.assertEqual(self.ext(None)[0], 401)
+
+    def test_flag_cached_reads_do_not_spend_budget(self):
+        # Reads inside the cache window are served without touching the shared
+        # budget, so a flood of reads cannot hold the flag at 429.
+        self.assertEqual(self.call(self.base, "/v1/flag/awai", None), (200, {"seq": 0}))
+        for _ in range(FLAG_RPM + 5):
+            self.assertEqual(self.call(self.base, "/v1/flag/awai", None), (200, {"seq": 0}))
+        # Refreshes still share one budget once the cache has expired.
+        for _ in range(FLAG_RPM - 1):
+            self.gw.flag_cache.clear()
+            self.assertEqual(self.call(self.base, "/v1/flag/awai", None)[0], 200)
+        self.gw.flag_cache.clear()
+        self.assertEqual(self.call(self.base, "/v1/flag/awai", None)[0], 429)
 
     def test_external_new_fields_and_all(self):
         ok = self.sig("x1", to=["muse", "codex"], requested_action="review", context_ref="repo#1",

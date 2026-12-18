@@ -410,16 +410,19 @@ class Handler(BaseHTTPRequestHandler):
         """
         if seat not in self.server.flag_seats or "?" in self.path:
             return self.respond(404, {"error": "not_found"}, "-", "flag")
-        if not self.server.flag_rates.permit("-"):
-            return self.respond(429, {"error": "rate_limited"}, "-", "flag")
         cfg = self.server.clients.get(seat)
         if not self.server.internal_url or not cfg or not cfg.get("signals", {}).get("subscribe"):
             return self.respond(503, {"error": "flag_unavailable"}, "-", "flag")
+        # The shared budget limits upstream refreshes, not reads: a fresh cached
+        # value is served without spending it, so unauthenticated callers cannot
+        # hold the hook at 429 by reading inside the cache window.
         now = time.monotonic()
         with self.server.flag_lock:
             cached = self.server.flag_cache.get(seat)
             if cached and cached[0] > now:
                 return self.respond(200, {"seq": cached[1]}, "-", "flag")
+        if not self.server.flag_rates.permit("-"):
+            return self.respond(429, {"error": "rate_limited"}, "-", "flag")
         seq, after = 0, 0
         for _ in range(FLAG_MAX_PAGES):
             code, out = self._upstream("GET", "", {"after": after, "limit": SIGNAL_MAX_LIMIT},
@@ -434,9 +437,8 @@ class Handler(BaseHTTPRequestHandler):
                 break
             after = rows[-1]["seq"]
         else:
-            # More visible signals than we scan: the flag still only moves
-            # forward, but report unavailable rather than a stale seq that
-            # could hide newer signals from the hook forever.
+            # More visible signals than we scan: report unavailable rather
+            # than a stale seq that could hide newer signals from the hook.
             return self.respond(503, {"error": "flag_unavailable"}, "-", "flag")
         with self.server.flag_lock:
             self.server.flag_cache[seat] = (time.monotonic() + FLAG_CACHE_S, seq)
