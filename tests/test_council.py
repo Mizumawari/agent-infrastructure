@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -89,3 +90,29 @@ class CouncilTest(unittest.TestCase):
         db.execute("CREATE TABLE jobs (id TEXT)")
         db.close()
         self.assertRaises(ValueError, self.send, self.a)
+
+    def test_db_file_owner_only(self):
+        # repro: under umask 022 the rehearsal DB (hidden refs) was created 0644
+        old = os.umask(0o022)
+        try:
+            db = os.path.dirname(self.db) + "/fresh.db"
+            step(db, dict(self.start), clock=lambda: self.now)
+        finally:
+            os.umask(old)
+        self.assertEqual(os.stat(db).st_mode & 0o777, 0o600)
+
+    def test_retry_after_expiry_is_idempotent(self):
+        # repro: a receipt stored before the deadline was answered "expired, input rejected" on retry
+        self.send(self.a)
+        self.now = 160
+        state = self.send(self.a)
+        self.assertEqual((state["phase"], state["pending"]), ("expired", ["b"]))
+        for changed in [dict(self.a, ref="other"), self.b, dict(self.a, packet="stale")]:
+            self.assertRaises(ValueError, self.send, changed)
+
+    def test_matching_ref_is_an_oracle(self):
+        # documented limitation for the trusted-chair model: a guessed hidden ref is
+        # refused without consuming the slot, so callers must never be seats themselves
+        self.send(self.a)
+        self.assertRaisesRegex(ValueError, "receipt already used", self.send, dict(self.b, ref="hidden"))
+        self.assertEqual(self.send({"meeting": "m"})["pending"], ["b"])

@@ -2,6 +2,7 @@
 import argparse
 from contextlib import closing
 import json
+import os
 import re
 import sqlite3
 import time
@@ -63,11 +64,22 @@ def apply(room, event):
             room["rounds"][room["phase"]] = {}
 
 
+def recorded(room, event):
+    """True when event repeats a receipt stored before expiry (idempotent retry, not new input)."""
+    stored = room["rounds"].get(event.get("phase"), {}).get(event.get("seat"))
+    rest = {k: v for k, v in event.items() if k not in ("meeting", "packet", "phase", "seat")}
+    return stored is not None and event.get("packet") == room["packet"] and stored == rest
+
+
 def step(db, event, *, clock=time.time):
     """Run one chair command atomically. Expiry is lazy and terminal."""
     if not isinstance(event, dict):
         raise ValueError("expected object")
     meeting = identifier(event["meeting"])
+    try:  # owner-only file, independent of the caller's umask (journals inherit the mode)
+        os.close(os.open(db, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        pass
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -101,7 +113,7 @@ def step(db, event, *, clock=time.time):
         conn.execute("INSERT INTO council_shadow_v1 VALUES (?,?) "
                      "ON CONFLICT(id) DO UPDATE SET body=excluded.body",
                      (meeting, json.dumps(room, sort_keys=True)))
-    if room["phase"] == "expired" and len(event) > 1:
+    if room["phase"] == "expired" and len(event) > 1 and not recorded(room, event):
         raise ValueError("expired, input rejected")
     return view(room)
 
