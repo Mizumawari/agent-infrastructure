@@ -58,8 +58,8 @@ def requests_for(state, deadline=None):
 
 
 def issue_ref(seat, phase, digest):
-    """Chair-issued answer id: <seat>-<phase>-<first 16 hex of sha256>."""
-    return identifier(f"{identifier(seat)}-{phase}-{council._digest(digest)[:16]}")
+    """Chair-issued answer id: <seat>-<phase>-<first 16 hex of sha256> (seat via council.ref_name)."""
+    return identifier(f"{council.ref_name(identifier(seat))}-{phase}-{council._digest(digest)[:16]}")
 
 
 def parse_summary(summary):
@@ -254,8 +254,9 @@ def ingest(db, store, signal, fetch, *, chair, meeting, issued, clock=time.time)
     conflicting) are never fetched. The state can still change between that check and the
     registration (deadline passing, a competing answer, a concurrent ingest, or `fetch` itself
     calling back into the chair), so sealing and `council.step` run under one per-DB lock and,
-    if `step` rejects, the body file (and meeting directory) this call created is removed.
-    A body sealed earlier for an already recorded answer is never removed.
+    if `step` raises, the body file (and meeting directory) this call created is removed only
+    when the DB provably does not hold this answer (`council.recorded`). A body sealed earlier,
+    or one whose answer is registered, is never removed.
     """
     state = council.step(db, dict(meeting=meeting), clock=clock)
     reply = verify_reply(signal, chair=chair, meeting=meeting, packet=state["packet"],
@@ -271,6 +272,14 @@ def ingest(db, store, signal, fetch, *, chair, meeting, issued, clock=time.time)
         _, created = store._put(meeting, event["ref"], body)
         try:
             return council.step(db, event, clock=clock)
-        except Exception:   # rejected by step: nothing was registered (step commits or raises)
-            store._discard(meeting, event["ref"], created)
+        except Exception:
+            # Remove the body only if the answer is provably not registered; if that cannot be
+            # established (or it was registered), keep it: an orphan is safer than a lost body.
+            try:
+                registered = council.recorded(db, meeting, event["phase"], event["seat"],
+                                              event["ref"])
+            except Exception:
+                registered = True
+            if not registered:
+                store._discard(meeting, event["ref"], created)
             raise

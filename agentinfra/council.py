@@ -69,6 +69,15 @@ def _name(value):
     return value
 
 
+def ref_name(name):
+    """Name part of a generated ref. Names within NAME_MAX are used as is; longer names (only in
+    rows written before the limit) become a stable 53-char prefix tagged with the name's sha256,
+    so every generated ref stays a valid identifier and distinct names stay distinct."""
+    if len(name) <= NAME_MAX:
+        return name
+    return f"{name[:NAME_MAX - 17]}.{hashlib.sha256(name.encode()).hexdigest()[:16]}"
+
+
 def _upgrade(room):
     """Rows written before the 4-condition version keep working (legacy = implicit gate)."""
     room.setdefault("done", [k for k, rows in room["rounds"].items()
@@ -78,7 +87,10 @@ def _upgrade(room):
                        ("require_evidence", False)):
         room.setdefault(key, value)
     if room["aliases"] and not room.get("mask_key"):
+        # Pre-mask_key anonymized rows: participants may hold digest-derived refs. Keep resolving
+        # those (resolve_participant_ref) but never publish them again (see docs, migration).
         room["mask_key"] = secrets.token_hex(16)   # persisted by the next step()
+        room["legacy_refs"] = True
     b = room["budget"]
     if b and "seq" not in b:
         # Pre-reservation-id rows: give each open reservation a fresh id (see docs, migration).
@@ -97,7 +109,7 @@ def active(room):
 def _masked_ref(key, alias, rnd, ref):
     """Meeting-local opaque participant ref: keyed HMAC of the chair ref, not derivable from the body."""
     tag = hmac.new(bytes.fromhex(key), f"{rnd}\0{ref}".encode(), hashlib.sha256).hexdigest()[:16]
-    return identifier(f"{alias}-{rnd}-{tag}")
+    return identifier(f"{ref_name(alias)}-{rnd}-{tag}")
 
 
 def _masked_refs(room):
@@ -132,7 +144,8 @@ def view(room):
                 pending=pending, interrupted=room.get("interrupted"), left=room["left"],
                 gate=dict(mode=room["gate"], verdict=room["verdict"]), ended=room["ended"],
                 budget=budget, partial=partial, aliases=room["aliases"],
-                masked_refs=_masked_refs(room), require_evidence=room["require_evidence"])
+                masked_refs=_masked_refs(room), require_evidence=room["require_evidence"],
+                legacy_refs=room.get("legacy_refs", False))
 
 
 def participant_view(state):
@@ -200,9 +213,28 @@ def resolve_participant_ref(state, ref):
     reverse = {masked: canonical for canonical, masked in state["masked_refs"].items()}
     if ref in reverse:
         return reverse[ref]
+    if state.get("legacy_refs"):
+        legacy = _legacy_refs(state)
+        if ref in legacy:
+            return legacy[ref]
     if state["phase"] in TERMINAL:
         return ref
     raise ValueError("unknown participant ref")
+
+
+def _legacy_refs(state):
+    """Participant refs as published before mask_key (`<alias>-<round>[-<digest16>]`), resolve-only.
+
+    Only for rows migrated from that format (`legacy_refs`), so refs already handed to seats
+    (and idempotent resends quoting them) keep working; new views never show this form.
+    """
+    aliases = state["aliases"]
+    out = {}
+    for rnd in ("initial", "challenge"):
+        for seat, entry in state["published"].get(rnd, {}).items():
+            tail = f"-{entry['digest'][:16]}" if "digest" in entry else ""
+            out[f"{aliases[seat]}-{rnd}{tail}"] = entry["ref"]
+    return out
 
 
 def _end(room, phase, reason):
@@ -655,6 +687,7 @@ def step(db, event, *, clock=time.time):
                     error = exc if isinstance(exc, ValueError) else ValueError("malformed command")
                     if ended and "settle" not in event and "release" not in event:
                         error = ValueError(f"{ended}, input rejected")
+        result = view(room)   # before committing: a view failure must not follow a commit
         conn.execute(f"INSERT INTO {TABLE} VALUES (?,?) "
                      "ON CONFLICT(id) DO UPDATE SET body=excluded.body",
                      (meeting, json.dumps(room, sort_keys=True)))
@@ -662,7 +695,18 @@ def step(db, event, *, clock=time.time):
                          [(now, meeting, *r, source) for r in audit])
     if error:
         raise error
-    return view(room)
+    return result
+
+
+def recorded(db, meeting, phase, seat, ref):
+    """Read-only: is `ref` the answer stored for (meeting, phase, seat)? Used to keep bodies of
+    answers that a failing call may nevertheless have registered."""
+    with closing(sqlite3.connect(db)) as conn:
+        row = conn.execute(f"SELECT body FROM {TABLE} WHERE id=?", (identifier(meeting),)).fetchone()
+    if not row:
+        return False
+    entry = json.loads(row[0])["rounds"].get(phase, {}).get(seat)
+    return bool(entry) and entry.get("ref") == ref
 
 
 def audit_log(db, meeting):

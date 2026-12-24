@@ -976,3 +976,132 @@ class CodexPR26Review(SealedBase):
                              state["published"]["initial"]["a"]["ref"])
             refs.append(entry["ref"])
         self.assertNotEqual(refs[0], refs[1])
+
+
+class CodexPR26Reverify(SealedBase):
+    """Regressions for the Codex re-verification of PR #26 (2026-12-24)."""
+
+    def legacy_rewrite(self, meeting, **aliases):
+        """Turn a row into its pre-mask_key form (optionally with over-long legacy aliases)."""
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            room = json.loads(conn.execute("SELECT body FROM council_shadow_v1 WHERE id=?",
+                                           (meeting,)).fetchone()[0])
+            room.pop("mask_key", None)
+            room.pop("legacy_refs", None)
+            room["aliases"].update(aliases)
+            conn.execute("UPDATE council_shadow_v1 SET body=? WHERE id=?",
+                         (json.dumps(room), meeting))
+
+    def go(self, meeting, seats):
+        issued = {cs.request_event_id(meeting, p, s) for p in ("initial", "challenge", "final")
+                  for s in seats}
+
+        def send(seat, body, phase, tail="", **over):
+            sig = self.reply(seat, body, phase, tail,
+                             caused_by=cs.request_event_id(meeting, phase, seat), **over)
+            return cs.ingest(self.db, self.store, sig, self.drop.__getitem__, chair=CHAIR,
+                             meeting=meeting, issued=issued, clock=lambda: self.now)
+        return send
+
+    def test_1_legacy_long_alias_registers_and_keeps_body(self):
+        from agentinfra.council import ID, participant_view
+        long_a = "x" * 54
+        self.send(dict(meeting="ml", packet="pk1", seats=["a", "b"], seconds=600,
+                       aliases={"a": "x" * 53, "b": "y"}))
+        go = self.go("ml", ["a", "b"])
+        go("a", b"ia", "initial")
+        go("b", b"ib", "initial")
+        go("a", b"ca", "challenge", " reply_to=y")
+        self.legacy_rewrite("ml", a=long_a)                 # row as written by 1ba64e5
+        state = go("b", b"cb", "challenge", " reply_to=" + long_a)
+        ref = cs.issue_ref("b", "challenge", sha(b"cb"))
+        self.assertEqual(state["phase"], "final")
+        self.assertEqual(state["published"]["challenge"]["b"]["ref"], ref)
+        self.assertEqual(self.store.get("ml", ref, sha(b"cb")), b"cb")   # body kept
+        pv = participant_view(self.send(dict(meeting="ml")))             # view works again
+        for rnd in pv["published"].values():
+            for item in rnd.values():
+                self.assertTrue(ID.fullmatch(item["ref"]), item["ref"])
+        mref = pv["published"]["challenge"][long_a]["ref"]
+        go("b", b"fb", "final", " decision=revise evidence_ref=" + mref)
+        state = go("a", b"fa", "final", " decision=keep")
+        self.assertEqual(state["published"]["final"]["b"]["evidence_ref"],
+                         state["published"]["challenge"]["a"]["ref"])
+        # long legacy seat names also yield valid, distinct chair refs
+        self.assertNotEqual(cs.issue_ref("s" * 60 + "1", "initial", sha(b"z")),
+                            cs.issue_ref("s" * 60 + "2", "initial", sha(b"z")))
+        self.assertTrue(ID.fullmatch(cs.issue_ref("s" * 79, "challenge", sha(b"z"))))
+
+    def test_2_failure_after_commit_never_deletes_registered_body(self):
+        from agentinfra import council
+        real = council.step
+
+        def commit_then_fail(db, event, **kw):
+            real(db, event, **kw)
+            if "ref" in event:
+                raise RuntimeError("crash after commit")
+            return real(db, dict(meeting=event["meeting"]), **kw)
+
+        council.step = commit_then_fail
+        self.addCleanup(setattr, council, "step", real)
+        with self.assertRaisesRegex(RuntimeError, "after commit"):
+            self.ingest(self.reply("a", b"kept"))
+        council.step = real
+        ref = cs.issue_ref("a", "initial", sha(b"kept"))
+        self.assertEqual(self.store.get("m", ref, sha(b"kept")), b"kept")
+        self.assertNotIn("a", self.send(self.m)["pending"])
+
+    def test_3_view_failure_rolls_back_and_removes_body(self):
+        from agentinfra import council
+        real = council.view
+        calls = []
+
+        def failing_view(room):
+            calls.append(1)
+            if any("a" in rows for rows in room["rounds"].values()):
+                raise ValueError("view failed")
+            return real(room)
+
+        council.view = failing_view
+        self.addCleanup(setattr, council, "view", real)
+        with self.assertRaisesRegex(ValueError, "view failed"):
+            self.ingest(self.reply("a", b"rolled back"))
+        council.view = real
+        self.assertTrue(calls)
+        self.assertIn("a", self.send(self.m)["pending"])                 # not registered
+        self.assertFalse(os.path.exists(self.dir + "/sealed/m"))           # body removed
+        self.assertNotIn("submit", [r["kind"] for r in audit_log(self.db, "m")])
+
+    def test_4_legacy_participant_refs_resolve_and_resend_after_abort(self):
+        from agentinfra.council import participant_view, resolve_participant_ref
+        aliases = {"a": "peer-x", "b": "peer-y", "c": "peer-z"}
+        self.send(dict(meeting="mo", packet="pk1", seats=self.seats, seconds=600, aliases=aliases))
+        go = self.go("mo", self.seats)
+        for s in self.seats:
+            go(s, f"i-{s}".encode(), "initial")
+        self.legacy_rewrite("mo")                            # meeting migrated mid-way
+        old_b = f"peer-y-initial-{sha(b'i-b')[:16]}"         # ref handed out by 1ba64e5
+        state = self.send(dict(meeting="mo"))
+        self.assertEqual(resolve_participant_ref(state, old_b),
+                         state["published"]["initial"]["b"]["ref"])
+        self.assertTrue(state["legacy_refs"])
+        self.assertNotIn(old_b, json.dumps(participant_view(state)))   # never re-published
+        for s, t in (("a", "peer-y"), ("b", "peer-z"), ("c", "peer-x")):
+            go(s, f"c-{s}".encode(), "challenge", " reply_to=" + t)
+        fin = dict(seat="a", body=b"f-a", phase="final", tail=" decision=revise evidence_ref=" + old_b)
+        state = go(fin["seat"], fin["body"], fin["phase"], fin["tail"])
+        self.assertEqual(state["phase"], "final")
+        self.send(dict(meeting="mo", command="abort"))
+        state = go(fin["seat"], fin["body"], fin["phase"], fin["tail"])  # idempotent resend
+        self.assertEqual(state["phase"], "aborted")
+        self.assertEqual(state["partial"]["final"]["a"]["evidence_ref"],
+                         state["published"]["initial"]["b"]["ref"])
+        # new-format meetings never accept the digest-derived form
+        self.send(dict(meeting="mn", packet="pk1", seats=["a", "b"], seconds=600,
+                       aliases={"a": "peer-x", "b": "peer-y"}))
+        gn = self.go("mn", ["a", "b"])
+        gn("a", b"na", "initial")
+        state = gn("b", b"nb", "initial")
+        self.assertFalse(state["legacy_refs"])
+        self.assertRaisesRegex(ValueError, "unknown participant ref", resolve_participant_ref,
+                               state, f"peer-y-initial-{sha(b'nb')[:16]}")
