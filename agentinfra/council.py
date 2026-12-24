@@ -1,14 +1,34 @@
-"""Offline deliberation rehearsal. Trusted chair only. No network or execution."""
+"""Offline deliberation rehearsal. Trusted chair only. No network or execution.
+
+State machine (one JSON row per meeting) plus an append-only audit table. The chair is
+the only caller; seats never call this module (see council_signal.py for the adapter
+that turns verified reply signals into chair commands with chair-issued refs).
+"""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
+import copy
 import json
 import os
 import re
 import sqlite3
 import time
 
+from .client import _try_lock
+
 ROUNDS = ("initial", "challenge", "final")
+OPEN = (*ROUNDS, "gate")                     # phases that a deadline can interrupt
+TERMINAL = ("closed", "async_closed", "expired", "aborted", "async_fallback", "halted_budget")
+DECISIONS = ("keep", "revise", "withdraw", "defer")
+VERDICTS = ("escalate", "async_close")
+LEAVE = ("absent", "declined")               # absent: chair confirms; declined: the seat itself
+COMMANDS = {"abort": ("aborted", "chair_abort"), "close": ("closed", "chair_close")}
+BUDGET = ("max_calls", "max_input_tokens", "max_output_tokens")
+TOKENS = ("input_tokens", "output_tokens")
+CHAIR = "chair"                              # pseudo-seat for the chair's own (gate) calls in the budget
+TABLE, LOG = "council_shadow_v1", "council_shadow_log"
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
+SOURCE = re.compile(r"[A-Za-z0-9_.:-]{1,100}")  # signal event_id shape (store.ident)
+DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
 def identifier(value):
@@ -17,105 +37,366 @@ def identifier(value):
     return value
 
 
+def _digest(value):
+    if not isinstance(value, str) or not DIGEST.fullmatch(value):
+        raise ValueError("expected lowercase sha256 digest")
+    return value
+
+
+def _count(value, low=0):
+    if type(value) is not int or not low <= value <= 10**9:
+        raise ValueError("expected a bounded integer")
+    return value
+
+
+def _fields(event, required, optional=()):
+    keys = set(event)
+    if not set(required) <= keys or keys - set(required) - set(optional):
+        raise ValueError("unexpected fields")
+
+
+def _upgrade(room):
+    """Rows written before the 4-condition version keep working (legacy = implicit gate)."""
+    room.setdefault("done", [k for k, rows in room["rounds"].items()
+                             if len(rows) == len(room["seats"])])
+    for key, value in (("left", {}), ("required", []), ("gate", "implicit"), ("verdict", None),
+                       ("ended", None), ("budget", None)):
+        room.setdefault(key, value)
+    return room
+
+
+def active(room):
+    return [s for s in room["seats"] if s not in room["left"]]
+
+
 def view(room):
+    """Chair view. A round is published only once complete; `partial` exists only after the end."""
     phase = room["phase"]
-    visible = {key: rows for key, rows in room["rounds"].items()
-               if len(rows) == len(room["seats"])}
-    pending = [s for s in room["seats"] if s not in room["rounds"].get(room.get("interrupted", phase), {})]
+    if phase in ROUNDS:
+        pending = [s for s in active(room) if s not in room["rounds"][phase]]
+    elif phase == "expired":
+        pending = [s for s in room["seats"] if room["left"].get(s, {}).get("status") == "interrupted"]
+    else:
+        pending = []
+    partial = None
+    if phase in TERMINAL:
+        partial = {k: rows for k, rows in room["rounds"].items() if k not in room["done"] and rows}
+    budget = None
+    if room["budget"]:
+        b = room["budget"]
+        budget = dict(limits=b["limits"], used=b["used"], over=b["over"],
+                      open=[dict(seat=r["seat"], phase=r["phase"]) for r in b["open"]])
     return dict(meeting=room["meeting"], packet=room["packet"], phase=phase,
-                deadline=room["deadline"], seats=room["seats"], published=visible,
-                pending=[] if phase == "closed" else pending,
-                interrupted=room.get("interrupted"))
+                deadline=room["deadline"], seats=room["seats"], required=room["required"],
+                published={k: room["rounds"][k] for k in room["done"]},
+                pending=pending, interrupted=room.get("interrupted"), left=room["left"],
+                gate=dict(mode=room["gate"], verdict=room["verdict"]), ended=room["ended"],
+                budget=budget, partial=partial)
 
 
-def apply(room, event):
+def _end(room, phase, reason):
+    room["phase"], room["ended"] = phase, reason
+
+
+def _advance(room):
+    """Move past the current round once every remaining seat has answered."""
+    phase = room["phase"]
+    if phase not in ROUNDS or any(s not in room["rounds"][phase] for s in active(room)):
+        return
+    room["done"].append(phase)
+    rows = room["rounds"][phase]
+    if phase == "initial":
+        if room["gate"] == "required":
+            room["phase"] = "gate"
+            return
+        nxt = "challenge"                       # legacy: implicit escalate
+    elif phase == "challenge":
+        if all(e.get("no_objection") for e in rows.values()):
+            return _end(room, "closed", "no_objection")   # implicit keep, final skipped
+        nxt = "final"
+    else:
+        return _end(room, "closed", "complete")
+    room["phase"] = nxt
+    room["rounds"][nxt] = {}
+
+
+def _submit(room, event):
     """One durable slot per (meeting, phase, seat). Never overwrite a receipt."""
-    phase = event["phase"]
-    seat = identifier(event["seat"])
+    phase = event.get("phase")
+    seat = identifier(event.get("seat"))
     if phase not in ROUNDS or seat not in room["seats"]:
         raise ValueError("unknown round or participant")
-    if event["packet"] != room["packet"]:
+    if event.get("packet") != room["packet"]:
         raise ValueError("wrong input version")
-    entry = {"ref": identifier(event["ref"])}
+    entry = {"ref": identifier(event.get("ref"))}
+    if "digest" in event:
+        entry["digest"] = _digest(event["digest"])
     if phase == "challenge":
-        target = identifier(event["reply_to"])
-        if target not in room["seats"] or target == seat:
-            raise ValueError("expected another initial respondent")
-        entry["reply_to"] = target
+        if event.get("no_objection") is True and "reply_to" not in event:
+            entry["no_objection"] = True
+        else:
+            target = identifier(event.get("reply_to"))
+            if target == seat or target not in room["rounds"]["initial"]:
+                raise ValueError("expected another initial respondent")
+            entry["reply_to"] = target
     elif phase == "final":
-        if event["decision"] not in ("keep", "revise", "withdraw", "defer"):
+        if event.get("decision") not in DECISIONS:
             raise ValueError("unknown disposition")
         entry["decision"] = event["decision"]
-    if set(event) != {"meeting", "packet", "phase", "seat", *entry}:
-        raise ValueError("unexpected fields")
+    _fields(event, {"meeting", "packet", "phase", "seat", *entry}, {"source"})
     previous = room["rounds"].get(phase, {}).get(seat)
     if previous == entry:
-        return
+        return []
     if previous or phase != room["phase"]:
         raise ValueError("conflicting submission or inactive phase")
+    if seat in room["left"]:
+        raise ValueError("participant has left")
     if any(item["ref"] == entry["ref"] for group in room["rounds"].values()
            for item in group.values()):
         raise ValueError("receipt already used")
-    rows = room["rounds"][phase]
-    rows[seat] = entry
-    if len(rows) == len(room["seats"]):
-        room["phase"] = (*ROUNDS, "closed")[ROUNDS.index(phase) + 1]
-        if room["phase"] != "closed":
-            room["rounds"][room["phase"]] = {}
+    b = room["budget"]
+    if b and not any(r == dict(seat=seat, phase=phase) for r in b["settled"]):
+        raise ValueError("unbudgeted submission: reserve and settle the call first")
+    room["rounds"][phase][seat] = entry
+    _advance(room)
+    return [(phase, seat, entry["ref"], "submit")]
 
 
-def recorded(room, event):
-    """True when event repeats a receipt stored before expiry (idempotent retry, not new input)."""
-    stored = room["rounds"].get(event.get("phase"), {}).get(event.get("seat"))
-    rest = {k: v for k, v in event.items() if k not in ("meeting", "packet", "phase", "seat")}
-    return stored is not None and event.get("packet") == room["packet"] and stored == rest
+def _verdict(room, event):
+    _fields(event, {"meeting", "verdict", "reason"}, {"source"})
+    if event["verdict"] not in VERDICTS:
+        raise ValueError("unknown verdict")
+    verdict = dict(verdict=event["verdict"], reason=identifier(event["reason"]))
+    if room["verdict"] == verdict:
+        return []
+    if room["verdict"] is not None:
+        raise ValueError("gate already decided")
+    if room["phase"] != "gate":
+        raise ValueError("no gate pending")
+    room["verdict"] = verdict
+    if verdict["verdict"] == "async_close":
+        _end(room, "async_closed", "async_close")
+    else:
+        room["phase"] = "challenge"
+        room["rounds"]["challenge"] = {}
+    return [("gate", CHAIR, verdict["reason"], "verdict:" + verdict["verdict"])]
+
+
+def _leave(room, event):
+    _fields(event, {"meeting", "seat", "leave"}, {"source"})
+    seat = identifier(event["seat"])
+    if seat not in room["seats"] or event["leave"] not in LEAVE:
+        raise ValueError("unknown participant or departure")
+    previous = room["left"].get(seat)
+    if previous and previous["status"] == event["leave"]:
+        return []
+    if previous:
+        raise ValueError("departure already recorded")
+    if room["phase"] in TERMINAL:
+        raise ValueError("meeting ended")
+    room["left"][seat] = dict(status=event["leave"], phase=room["phase"])
+    if seat in room["required"]:
+        _end(room, "async_fallback", "required_left")
+    elif len(active(room)) < 2:
+        _end(room, "async_fallback", "quorum_lost")
+    else:
+        _advance(room)
+    return [(room["left"][seat]["phase"], seat, None, event["leave"])]
+
+
+def _command(room, event):
+    _fields(event, {"meeting", "command"}, {"reason", "source"})
+    if event["command"] not in COMMANDS:
+        raise ValueError("unknown command")
+    phase, tag = COMMANDS[event["command"]]
+    reason = None if "reason" not in event else identifier(event["reason"])
+    if room["phase"] in TERMINAL:
+        if room["ended"] == tag:
+            return []
+        raise ValueError("meeting ended")
+    _end(room, phase, tag)
+    return [(phase, CHAIR, reason, event["command"])]
+
+
+def _call(room, value):
+    if not isinstance(value, dict) or set(value) != {"seat", "phase", *TOKENS}:
+        raise ValueError("expected seat, phase, input_tokens, output_tokens")
+    seat = identifier(value["seat"])
+    if seat != CHAIR and seat not in room["seats"]:
+        raise ValueError("unknown participant")
+    if value["phase"] not in OPEN:
+        raise ValueError("unknown round")
+    return dict(seat=seat, phase=value["phase"], **{k: _count(value[k]) for k in TOKENS})
+
+
+def _reserve(room, event):
+    _fields(event, {"meeting", "reserve"}, {"source"})
+    b = room["budget"]
+    if not b:
+        raise ValueError("no budget configured")
+    call = _call(room, event["reserve"])
+    if room["phase"] in TERMINAL:
+        raise ValueError("meeting ended")
+    if call["phase"] != room["phase"] or call["seat"] in room["left"]:
+        raise ValueError("reservation outside the active round")
+    if any(r["seat"] == call["seat"] and r["phase"] == call["phase"] for r in b["open"]):
+        raise ValueError("already reserved")
+    want = dict(max_calls=1, max_input_tokens=call["input_tokens"],
+                max_output_tokens=call["output_tokens"])
+    for limit, used in zip(BUDGET, ("calls", *TOKENS)):
+        held = len(b["open"]) if limit == "max_calls" else sum(r[used] for r in b["open"])
+        if b["used"][used] + held + want[limit] > b["limits"][limit]:
+            raise ValueError("budget exceeded")
+    b["open"].append(call)
+    return [(call["phase"], call["seat"], None, "reserve")]
+
+
+def _settle(room, event):
+    _fields(event, {"meeting", "settle"}, {"source"})
+    b = room["budget"]
+    if not b:
+        raise ValueError("no budget configured")
+    call = _call(room, event["settle"])
+    match = [r for r in b["open"] if r["seat"] == call["seat"] and r["phase"] == call["phase"]]
+    if not match:
+        raise ValueError("no matching reservation")
+    b["open"].remove(match[0])
+    b["used"]["calls"] += 1
+    for k in TOKENS:
+        b["used"][k] += call[k]
+    b["settled"].append(dict(seat=call["seat"], phase=call["phase"]))
+    if any(b["used"][u] > b["limits"][l] for l, u in zip(BUDGET, ("calls", *TOKENS))):
+        b["over"] = True
+        if room["phase"] not in TERMINAL:
+            _end(room, "halted_budget", "budget")
+    return [(call["phase"], call["seat"], None, "settle")]
+
+
+def apply(room, event):
+    """Apply one chair command; return audit rows (empty for an idempotent repeat)."""
+    for key, handler in (("verdict", _verdict), ("leave", _leave), ("command", _command),
+                         ("reserve", _reserve), ("settle", _settle)):
+        if key in event:
+            return handler(room, event)
+    return _submit(room, event)
+
+
+def _create(event, meeting, now):
+    _fields(event, {"meeting", "packet", "seats", "seconds"}, {"required", "budget", "gate", "source"})
+    seats, seconds = event["seats"], event["seconds"]
+    if not isinstance(seats, list) or not 2 <= len(seats) <= 5 or len(
+            {identifier(s) for s in seats}) != len(seats) or CHAIR in seats:
+        raise ValueError("expected 2-5 distinct seats")
+    if type(seconds) is not int or not 1 <= seconds <= 1800:
+        raise ValueError("seconds outside 1..1800")
+    required = event.get("required", [])
+    if not isinstance(required, list) or len(set(required)) != len(required) or not set(
+            required) <= set(seats):
+        raise ValueError("required seats must be distinct members")
+    gate = event.get("gate", False)
+    if type(gate) is not bool:
+        raise ValueError("gate must be true or false")
+    budget = event.get("budget")
+    if budget is not None:
+        if not isinstance(budget, dict) or set(budget) != set(BUDGET):
+            raise ValueError("budget needs max_calls, max_input_tokens, max_output_tokens")
+        budget = dict(limits={k: _count(budget[k], 1) for k in BUDGET},
+                      used=dict(calls=0, input_tokens=0, output_tokens=0),
+                      open=[], settled=[], over=False)
+    return dict(meeting=meeting, seats=seats, packet=identifier(event["packet"]),
+                deadline=now + seconds, phase="initial", rounds={"initial": {}}, done=[],
+                left={}, required=required, gate="required" if gate else "implicit",
+                verdict=None, ended=None, budget=budget)
+
+
+def _expire(room, now):
+    """Lazy, terminal expiry. Unanswered remaining seats are recorded as interrupted."""
+    phase = room["phase"]
+    if phase not in OPEN or now < room["deadline"]:
+        return []
+    room["interrupted"] = phase
+    missing = [s for s in active(room) if phase in ROUNDS and s not in room["rounds"][phase]]
+    for seat in missing:
+        room["left"][seat] = dict(status="interrupted", phase=phase)
+    _end(room, "expired", "deadline")
+    return [(phase, seat, None, "interrupted") for seat in missing] or [(phase, None, None, "expired")]
 
 
 def step(db, event, *, clock=time.time):
-    """Run one chair command atomically. Expiry is lazy and terminal."""
+    """Run one chair command atomically. A rejected command still commits a due expiry."""
     if not isinstance(event, dict):
         raise ValueError("expected object")
-    meeting = identifier(event["meeting"])
+    meeting = identifier(event.get("meeting"))
+    source = event.get("source")
+    if source is not None and (not isinstance(source, str) or not SOURCE.fullmatch(source)):
+        raise ValueError("expected source event id")
     try:  # owner-only file, independent of the caller's umask (journals inherit the mode)
         os.close(os.open(db, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     except FileExistsError:
         pass
+    error = None
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if tables - {"council_shadow_v1"}:
+        if tables - {TABLE, LOG}:
             raise ValueError("use an isolated rehearsal database")
-        conn.execute("CREATE TABLE IF NOT EXISTS council_shadow_v1 "
-                     "(id TEXT PRIMARY KEY, body TEXT NOT NULL)")
-        row = conn.execute("SELECT body FROM council_shadow_v1 WHERE id=?", (meeting,)).fetchone()
+        conn.execute(f"CREATE TABLE IF NOT EXISTS {TABLE} (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
+        conn.execute(f"CREATE TABLE IF NOT EXISTS {LOG} (at INTEGER NOT NULL, meeting TEXT NOT NULL, "
+                     "phase TEXT, seat TEXT, ref TEXT, kind TEXT NOT NULL, source_event_id TEXT)")
+        for op in ("UPDATE", "DELETE"):
+            conn.execute(f"CREATE TRIGGER IF NOT EXISTS {LOG}_no_{op.lower()} BEFORE {op} ON {LOG} "
+                         "BEGIN SELECT RAISE(ABORT, 'append-only'); END")
+        row = conn.execute(f"SELECT body FROM {TABLE} WHERE id=?", (meeting,)).fetchone()
         now = int(clock())
-        if set(event) == {"meeting", "packet", "seats", "seconds"}:
-            seats = event["seats"]
-            seconds = event["seconds"]
+        if "seats" in event:
             if row:
                 raise ValueError("meeting already exists")
-            if not isinstance(seats, list) or not 2 <= len(seats) <= 5 or len(
-                    {identifier(s) for s in seats}) != len(seats):
-                raise ValueError("expected 2-5 distinct seats")
-            if type(seconds) is not int or not 1 <= seconds <= 1800:
-                raise ValueError("seconds outside 1..1800")
-            room = dict(meeting=meeting, seats=seats, packet=identifier(event["packet"]),
-                        deadline=now + seconds, phase="initial", rounds={"initial": {}})
+            room = _create(event, meeting, now)
+            audit = [("initial", None, None, "create")]
         else:
             if not row:
                 raise ValueError("meeting not found")
-            room = json.loads(row[0])
-            if room["phase"] in ROUNDS and now >= room["deadline"]:
-                room["interrupted"] = room["phase"]
-                room["phase"] = "expired"
-            if set(event) != {"meeting"} and room["phase"] != "expired":
-                apply(room, event)
-        conn.execute("INSERT INTO council_shadow_v1 VALUES (?,?) "
+            room = _upgrade(json.loads(row[0]))
+            audit = _expire(room, now)
+            if set(event) != {"meeting"}:
+                ended = room["phase"] if room["phase"] in TERMINAL else None
+                trial = copy.deepcopy(room)
+                try:
+                    rows = apply(trial, event)
+                    if ended and any(r[3] != "settle" for r in rows):
+                        raise ValueError("meeting ended")
+                    room, audit = trial, audit + rows
+                except (ValueError, KeyError, TypeError) as exc:
+                    error = exc if isinstance(exc, ValueError) else ValueError("malformed command")
+                    if ended and "settle" not in event:
+                        error = ValueError(f"{ended}, input rejected")
+        conn.execute(f"INSERT INTO {TABLE} VALUES (?,?) "
                      "ON CONFLICT(id) DO UPDATE SET body=excluded.body",
                      (meeting, json.dumps(room, sort_keys=True)))
-    if room["phase"] == "expired" and len(event) > 1 and not recorded(room, event):
-        raise ValueError("expired, input rejected")
+        conn.executemany(f"INSERT INTO {LOG} VALUES (?,?,?,?,?,?,?)",
+                         [(now, meeting, *r, source) for r in audit])
+    if error:
+        raise error
     return view(room)
+
+
+def audit_log(db, meeting):
+    """Chair-only read of the append-only audit rows for one meeting, oldest first."""
+    with closing(sqlite3.connect(db)) as conn:
+        rows = conn.execute(f"SELECT at, meeting, phase, seat, ref, kind, source_event_id FROM {LOG} "
+                            "WHERE meeting=? ORDER BY rowid", (identifier(meeting),)).fetchall()
+    keys = ("at", "meeting", "phase", "seat", "ref", "kind", "source_event_id")
+    return [dict(zip(keys, r)) for r in rows]
+
+
+@contextmanager
+def chair_lock(db):
+    """Single chair process per DB: non-blocking flock on `<db>.lock`."""
+    fd = os.open(db + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a+b") as lock:
+        if not _try_lock(lock):
+            raise BlockingIOError("chair already running for this database")
+        yield
 
 
 def demo():
@@ -135,17 +416,37 @@ def demo():
                 yield step(db, event)
 
 
+def demo_staged():
+    """Two-stage default: blind initial, chair gate, async close without waking seats again."""
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory() as directory:
+        db = directory + "/demo.db"
+        base = dict(meeting="demo", packet="fixture-v1")
+        seats = ["alpha", "beta", "gamma"]
+        yield step(db, dict(base, seats=seats, seconds=300, gate=True, required=["alpha"],
+                            budget=dict(max_calls=4, max_input_tokens=9000, max_output_tokens=2000)))
+        for seat in seats:
+            call = dict(seat=seat, phase="initial", input_tokens=2000, output_tokens=500)
+            step(db, dict(meeting="demo", reserve=call))
+            step(db, dict(meeting="demo", settle=dict(call, input_tokens=1800, output_tokens=420)))
+            yield step(db, dict(base, phase="initial", seat=seat, ref=f"initial-{seat}"))
+        yield step(db, dict(meeting="demo", verdict="async_close", reason="agree-no-counterexample"))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--demo", action="store_true")
+    mode.add_argument("--demo-staged", action="store_true")
     mode.add_argument("--db")
     parser.add_argument("event", nargs="?", help="one JSON command with opaque refs only")
     args = parser.parse_args()
     if bool(args.db) != (args.event is not None):
-        parser.error("use --demo or --db PATH EVENT")
+        parser.error("use --demo, --demo-staged or --db PATH EVENT")
     try:
-        for result in demo() if args.demo else [step(args.db, json.loads(args.event))]:
+        runs = demo() if args.demo else demo_staged() if args.demo_staged else [
+            step(args.db, json.loads(args.event))]
+        for result in runs:
             print(json.dumps(result, sort_keys=True))
     except (ValueError, TypeError, KeyError, sqlite3.Error) as exc:
         parser.error(str(exc))
