@@ -9,10 +9,17 @@ token, see docs/api.md), never from anything the seat writes. The council `ref` 
 derived here from seat, phase and the body sha256, so no externally chosen ref ever
 reaches the state machine (the "receipt already used" oracle cannot be probed).
 """
+from contextlib import contextmanager
 import hashlib
 import os
 import stat
 import time
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
 
 from . import council
 from .council import ROUNDS, DECISIONS, identifier
@@ -128,8 +135,9 @@ def to_council_event(reply, *, meeting, packet, state=None):
     for key in ("reply_to", "no_objection", "decision", "evidence_ref"):
         if key in reply:
             value = reply[key]
-            if state and state.get("aliases") and (
-                    reply["phase"] == state["phase"] or reply["phase"] in state.get("published", {})):
+            # Aliases and published masked refs always resolve (also after the meeting ended, so
+            # an idempotent resend of an anonymized answer still matches its stored entry).
+            if state and state.get("aliases"):
                 if key == "reply_to":
                     value = council.resolve_alias(state, value)
                 elif key == "evidence_ref":
@@ -151,14 +159,16 @@ class SealedStore:
 
     @staticmethod
     def _ensure_dir(path):
+        created = True
         try:
             os.mkdir(path, 0o700)
             os.chmod(path, 0o700)
         except FileExistsError:
-            pass
+            created = False
         st = os.lstat(path)
         if not stat.S_ISDIR(st.st_mode) or st.st_mode & 0o077 or st.st_uid != os.getuid():
             raise ValueError("sealed store must be an owner-only directory")
+        return created
 
     def _path(self, meeting, ref):
         directory = os.path.join(self.root, identifier(meeting))
@@ -171,21 +181,46 @@ class SealedStore:
             return fh.read()
 
     def put(self, meeting, ref, body):
+        return self._put(meeting, ref, body)[0]
+
+    def _put(self, meeting, ref, body):
+        """Write once. Returns (digest, created) where created says what `_discard` may undo."""
         if not isinstance(body, bytes):
             raise ValueError("expected bytes")
         digest = hashlib.sha256(body).hexdigest()
-        path = self._path(meeting, ref)
+        directory = os.path.join(self.root, identifier(meeting))
+        new_dir = self._ensure_dir(directory)
+        path = os.path.join(directory, identifier(ref))
         try:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         except FileExistsError:
             if hashlib.sha256(self._read(path)).hexdigest() != digest:
                 raise ValueError("ref already holds different content") from None
-            return digest
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(body)
-            fh.flush()
-            os.fsync(fh.fileno())
-        return digest
+            return digest, (False, new_dir)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(body)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:
+            self._discard(meeting, ref, (True, new_dir))
+            raise
+        return digest, (True, new_dir)
+
+    def _discard(self, meeting, ref, created):
+        """Undo only what `_put` itself created (never a body that was already sealed)."""
+        new_file, new_dir = created
+        directory = os.path.join(self.root, identifier(meeting))
+        if new_file:
+            try:
+                os.unlink(os.path.join(directory, identifier(ref)))
+            except FileNotFoundError:
+                pass
+        if new_dir:
+            try:
+                os.rmdir(directory)
+            except OSError:                 # not empty: another answer was sealed meanwhile
+                pass
 
     def get(self, meeting, ref, digest):
         body = self._read(self._path(meeting, ref))
@@ -194,21 +229,48 @@ class SealedStore:
         return body
 
 
+@contextmanager
+def _ingest_lock(db):
+    """Blocking per-DB lock that serializes the final check, sealing and registration of ingests.
+
+    Separate from `council.chair_lock` (non-blocking, held by a long-lived chair) so a chair
+    process can ingest while holding its own lock. `fetch` runs outside this lock.
+    """
+    fd = os.open(os.fspath(db) + ".ingest.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a+b") as fh:
+        if fcntl:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        else:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        yield
+
+
 def ingest(db, store, signal, fetch, *, chair, meeting, issued, clock=time.time):
     """Verify a reply signal, pre-check state transition, seal its body, and record it.
 
     `fetch(locator) -> bytes` reads the seat's private drop; it is the caller's I/O.
-    Running `council.check` before `fetch`/`store.put` prevents rejected, expired,
-    unbudgeted, or conflicting replies from leaving orphan files in `SealedStore`.
+    `council.check` runs before `fetch` so obviously rejected replies (expired, unbudgeted,
+    conflicting) are never fetched. The state can still change between that check and the
+    registration (deadline passing, a competing answer, a concurrent ingest, or `fetch` itself
+    calling back into the chair), so sealing and `council.step` run under one per-DB lock and,
+    if `step` rejects, the body file (and meeting directory) this call created is removed.
+    A body sealed earlier for an already recorded answer is never removed.
     """
     state = council.step(db, dict(meeting=meeting), clock=clock)
     reply = verify_reply(signal, chair=chair, meeting=meeting, packet=state["packet"],
                          seats=state["seats"], issued=issued)
     event = to_council_event(reply, meeting=meeting, packet=state["packet"], state=state)
     council.check(db, event, clock=clock)
-    if reply["kind"] == "answer":
-        body = fetch(reply["locator"])
-        if not isinstance(body, bytes) or hashlib.sha256(body).hexdigest() != reply["sha256"]:
-            raise ValueError("body does not match the signalled sha256")
-        store.put(meeting, event["ref"], body)
-    return council.step(db, event, clock=clock)
+    if reply["kind"] != "answer":
+        return council.step(db, event, clock=clock)
+    body = fetch(reply["locator"])
+    if not isinstance(body, bytes) or hashlib.sha256(body).hexdigest() != reply["sha256"]:
+        raise ValueError("body does not match the signalled sha256")
+    with _ingest_lock(db):
+        _, created = store._put(meeting, event["ref"], body)
+        try:
+            return council.step(db, event, clock=clock)
+        except Exception:   # rejected by step: nothing was registered (step commits or raises)
+            store._discard(meeting, event["ref"], created)
+            raise

@@ -7,6 +7,8 @@ that turns verified reply signals into chair commands with chair-issued refs).
 import argparse
 from contextlib import closing, contextmanager
 import copy
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -30,6 +32,9 @@ TABLE, LOG = "council_shadow_v1", "council_shadow_log"
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 SOURCE = re.compile(r"[A-Za-z0-9_.:-]{1,100}")  # signal event_id shape (store.ident)
 DIGEST = re.compile(r"[0-9a-f]{64}")
+# Generated refs must stay within ID (80 chars): "<name>-<round>-<16 hex>" adds at most 27 chars,
+# so names that feed a generated ref (aliases; seats of new meetings) are capped at 53.
+NAME_MAX = 80 - len("-challenge-") - 16
 
 
 def identifier(value):
@@ -56,6 +61,14 @@ def _fields(event, required, optional=()):
         raise ValueError("unexpected fields")
 
 
+def _name(value):
+    """A seat or alias name short enough that every ref generated from it is a valid identifier."""
+    value = identifier(value)
+    if len(value) > NAME_MAX:
+        raise ValueError(f"name longer than {NAME_MAX} characters")
+    return value
+
+
 def _upgrade(room):
     """Rows written before the 4-condition version keep working (legacy = implicit gate)."""
     room.setdefault("done", [k for k, rows in room["rounds"].items()
@@ -64,6 +77,16 @@ def _upgrade(room):
                        ("ended", None), ("budget", None), ("aliases", {}),
                        ("require_evidence", False)):
         room.setdefault(key, value)
+    if room["aliases"] and not room.get("mask_key"):
+        room["mask_key"] = secrets.token_hex(16)   # persisted by the next step()
+    b = room["budget"]
+    if b and "seq" not in b:
+        # Pre-reservation-id rows: give each open reservation a fresh id (see docs, migration).
+        b["seq"] = 0
+        b.setdefault("released", [])
+        for r in b["open"]:
+            b["seq"] += 1
+            r["id"] = f"rsv-{b['seq']}"
     return room
 
 
@@ -71,10 +94,18 @@ def active(room):
     return [s for s in room["seats"] if s not in room["left"]]
 
 
-def _masked_ref(alias, rnd, entry):
-    if "digest" in entry:
-        return f"{alias}-{rnd}-{entry['digest'][:16]}"
-    return f"{alias}-{rnd}"
+def _masked_ref(key, alias, rnd, ref):
+    """Meeting-local opaque participant ref: keyed HMAC of the chair ref, not derivable from the body."""
+    tag = hmac.new(bytes.fromhex(key), f"{rnd}\0{ref}".encode(), hashlib.sha256).hexdigest()[:16]
+    return identifier(f"{alias}-{rnd}-{tag}")
+
+
+def _masked_refs(room):
+    """Chair-ref -> participant-ref for published rounds of an anonymized meeting (key stays in the DB)."""
+    if not room["aliases"]:
+        return {}
+    return {entry["ref"]: _masked_ref(room["mask_key"], room["aliases"][seat], rnd, entry["ref"])
+            for rnd in room["done"] for seat, entry in room["rounds"][rnd].items()}
 
 
 def view(room):
@@ -93,18 +124,23 @@ def view(room):
     if room["budget"]:
         b = room["budget"]
         budget = dict(limits=b["limits"], used=b["used"], over=b["over"],
-                      open=[dict(seat=r["seat"], phase=r["phase"]) for r in b["open"]])
+                      open=[dict(seat=r["seat"], phase=r["phase"], reservation=r["id"])
+                            for r in b["open"]])
     return dict(meeting=room["meeting"], packet=room["packet"], phase=phase,
                 deadline=room["deadline"], seats=room["seats"], required=room["required"],
                 published={k: room["rounds"][k] for k in room["done"]},
                 pending=pending, interrupted=room.get("interrupted"), left=room["left"],
                 gate=dict(mode=room["gate"], verdict=room["verdict"]), ended=room["ended"],
                 budget=budget, partial=partial, aliases=room["aliases"],
-                require_evidence=room["require_evidence"])
+                masked_refs=_masked_refs(room), require_evidence=room["require_evidence"])
 
 
 def participant_view(state):
-    """Seat-safe view of published rounds. Masks seat names and refs while an anonymized meeting is open."""
+    """Seat-safe view of published rounds. Masks seat names and refs while an anonymized meeting is open.
+
+    While open, refs are meeting-local opaque ids and digests are withheld, so a seat cannot match
+    a known body to an alias by hashing it. See docs (residual risks) for what remains inferable.
+    """
     aliases = state.get("aliases") or {}
     phase = state["phase"]
     out = dict(meeting=state["meeting"], packet=state["packet"], phase=phase,
@@ -114,18 +150,14 @@ def participant_view(state):
         if aliases:
             out["aliases"] = dict(aliases)
         return out
-    ref_map = {}
+    ref_map = state["masked_refs"]
     for rnd in ROUNDS:
         if rnd not in state["published"]:
             continue
         masked_round = {}
         for seat, entry in sorted(state["published"][rnd].items(), key=lambda item: aliases[item[0]]):
             alias = aliases[seat]
-            mref = _masked_ref(alias, rnd, entry)
-            ref_map[entry["ref"]] = mref
-            item = {"ref": mref}
-            if "digest" in entry:
-                item["digest"] = entry["digest"]
+            item = {"ref": ref_map[entry["ref"]]}
             if "no_objection" in entry:
                 item["no_objection"] = entry["no_objection"]
             if "reply_to" in entry:
@@ -140,27 +172,36 @@ def participant_view(state):
 
 
 def resolve_alias(state, label):
-    """Translate a participant alias back to the canonical seat name (identity when unmasked)."""
+    """Translate a participant alias back to the canonical seat name (identity when unmasked).
+
+    After the meeting ends the participant view is unmasked, so a canonical name is passed
+    through as well (the state machine still decides); an alias always resolves.
+    """
     label = identifier(label)
     aliases = state.get("aliases") or {}
     if not aliases:
         return label
     reverse = {alias: seat for seat, alias in aliases.items()}
-    if label not in reverse:
-        raise ValueError("unknown alias")
-    return reverse[label]
+    if label in reverse:
+        return reverse[label]
+    if state["phase"] in TERMINAL:
+        return label
+    raise ValueError("unknown alias")
 
 
 def resolve_participant_ref(state, ref):
-    """Translate an anonymized participant ref back to the canonical chair ref (identity when unmasked)."""
+    """Translate an anonymized participant ref back to the canonical chair ref (identity when unmasked).
+
+    Masked refs of published rounds always resolve, also after the meeting ended (idempotent resend).
+    """
     ref = identifier(ref)
-    aliases = state.get("aliases") or {}
-    if not aliases:
+    if not state.get("aliases"):
         return ref
-    for rnd in ("initial", "challenge"):
-        for seat, entry in state["published"].get(rnd, {}).items():
-            if _masked_ref(aliases[seat], rnd, entry) == ref:
-                return entry["ref"]
+    reverse = {masked: canonical for canonical, masked in state["masked_refs"].items()}
+    if ref in reverse:
+        return reverse[ref]
+    if state["phase"] in TERMINAL:
+        return ref
     raise ValueError("unknown participant ref")
 
 
@@ -329,15 +370,38 @@ def _command(room, event):
     return [(phase, CHAIR, reason, event["command"])]
 
 
-def _call(room, value):
-    if not isinstance(value, dict) or set(value) != {"seat", "phase", *TOKENS}:
-        raise ValueError("expected seat, phase, input_tokens, output_tokens")
+def _call(room, value, extra=()):
+    if not isinstance(value, dict) or set(value) != {"seat", "phase", *TOKENS, *extra}:
+        raise ValueError("expected seat, phase, input_tokens, output_tokens"
+                         + "".join(", " + k for k in extra))
     seat = identifier(value["seat"])
     if seat != CHAIR and seat not in room["seats"]:
         raise ValueError("unknown participant")
     if value["phase"] not in OPEN:
         raise ValueError("unknown round")
     return dict(seat=seat, phase=value["phase"], **{k: _count(value[k]) for k in TOKENS})
+
+
+def _reservation(b, seat, phase, rid):
+    """Look a reservation up by its id; seat and phase must match the one it was issued for.
+
+    Returns ("open", entry) | ("settled", entry) | ("released", None). An unknown id, or an id
+    issued to another seat/round, is refused, so a stale or misrouted release/settle can never
+    consume a newer reservation of the same (seat, phase).
+    """
+    rid = identifier(rid)
+    for state, rows in (("open", b["open"]), ("settled", b["settled"])):
+        for r in rows:
+            if r.get("id") == rid:
+                if (r["seat"], r["phase"]) != (seat, phase):
+                    raise ValueError("reservation belongs to another seat or round")
+                return state, r
+    for r in b["released"]:
+        if r["id"] == rid:
+            if (r["seat"], r["phase"]) != (seat, phase):
+                raise ValueError("reservation belongs to another seat or round")
+            return "released", None
+    raise ValueError("no matching reservation")
 
 
 def _reserve(room, event):
@@ -359,8 +423,10 @@ def _reserve(room, event):
         held = len(b["open"]) if limit == "max_calls" else sum(r[used] for r in b["open"])
         if b["used"][used] + held + want[limit] > b["limits"][limit]:
             raise ValueError("budget exceeded")
+    b["seq"] += 1                      # monotonic per meeting: an id is never issued twice
+    call["id"] = f"rsv-{b['seq']}"
     b["open"].append(call)
-    return [(call["phase"], call["seat"], None, "reserve")]
+    return [(call["phase"], call["seat"], call["id"], "reserve")]
 
 
 def _settle(room, event):
@@ -368,20 +434,25 @@ def _settle(room, event):
     b = room["budget"]
     if not b:
         raise ValueError("no budget configured")
-    call = _call(room, event["settle"])
-    match = [r for r in b["open"] if r["seat"] == call["seat"] and r["phase"] == call["phase"]]
-    if not match:
-        raise ValueError("no matching reservation")
-    b["open"].remove(match[0])
+    call = _call(room, event["settle"], ("reservation",))
+    state, entry = _reservation(b, call["seat"], call["phase"], event["settle"]["reservation"])
+    if state == "settled":
+        if all(entry[k] == call[k] for k in TOKENS):
+            return []                  # resent settle of the same call
+        raise ValueError("reservation already settled with different usage")
+    if state == "released":
+        raise ValueError("reservation was released")
+    b["open"].remove(entry)
     b["used"]["calls"] += 1
     for k in TOKENS:
         b["used"][k] += call[k]
-    b["settled"].append(dict(seat=call["seat"], phase=call["phase"]))
+    b["settled"].append(dict(seat=call["seat"], phase=call["phase"], id=entry["id"],
+                             **{k: call[k] for k in TOKENS}))
     if any(b["used"][u] > b["limits"][l] for l, u in zip(BUDGET, ("calls", *TOKENS))):
         b["over"] = True
         if room["phase"] not in TERMINAL:
             _end(room, "halted_budget", "budget")
-    return [(call["phase"], call["seat"], None, "settle")]
+    return [(call["phase"], call["seat"], entry["id"], "settle")]
 
 
 def _release(room, event):
@@ -391,17 +462,20 @@ def _release(room, event):
     if not b:
         raise ValueError("no budget configured")
     val = event["release"]
-    if not isinstance(val, dict) or set(val) != {"seat", "phase"}:
-        raise ValueError("expected seat, phase")
+    if not isinstance(val, dict) or set(val) != {"seat", "phase", "reservation"}:
+        raise ValueError("expected seat, phase, reservation")
     seat = identifier(val["seat"])
     phase = val["phase"]
     if (seat != CHAIR and seat not in room["seats"]) or phase not in OPEN:
         raise ValueError("unknown participant or round")
-    match = [r for r in b["open"] if r["seat"] == seat and r["phase"] == phase]
-    if not match:
-        raise ValueError("no matching reservation")
-    b["open"].remove(match[0])
-    return [(phase, seat, None, "release")]
+    state, entry = _reservation(b, seat, phase, val["reservation"])
+    if state == "released":
+        return []                      # resent release of the same reservation
+    if state == "settled":
+        raise ValueError("reservation already settled")
+    b["open"].remove(entry)
+    b["released"].append(dict(seat=seat, phase=phase, id=entry["id"]))
+    return [(phase, seat, entry["id"], "release")]
 
 
 def apply(room, event):
@@ -417,7 +491,7 @@ def _build_aliases(seats, anonymize, explicit):
     if explicit is not None:
         if not isinstance(explicit, dict) or set(explicit) != set(seats):
             raise ValueError("aliases must map every seat")
-        cleaned = {s: identifier(explicit[s]) for s in seats}
+        cleaned = {s: _name(explicit[s]) for s in seats}
         vals = set(cleaned.values())
         if len(vals) != len(seats) or CHAIR in vals or vals & set(seats):
             raise ValueError("aliases must be distinct identifiers disjoint from seats and chair")
@@ -437,7 +511,7 @@ def _create(event, meeting, now):
             {"required", "budget", "gate", "source", "anonymize", "aliases", "require_evidence"})
     seats, seconds = event["seats"], event["seconds"]
     if not isinstance(seats, list) or not 2 <= len(seats) <= 5 or len(
-            {identifier(s) for s in seats}) != len(seats) or CHAIR in seats:
+            {_name(s) for s in seats}) != len(seats) or CHAIR in seats:
         raise ValueError("expected 2-5 distinct seats")
     if type(seconds) is not int or not 1 <= seconds <= 1800:
         raise ValueError("seconds outside 1..1800")
@@ -461,12 +535,15 @@ def _create(event, meeting, now):
             raise ValueError("budget needs max_calls, max_input_tokens, max_output_tokens")
         budget = dict(limits={k: _count(budget[k], 1) for k in BUDGET},
                       used=dict(calls=0, input_tokens=0, output_tokens=0),
-                      open=[], settled=[], over=False)
-    return dict(meeting=meeting, seats=seats, packet=identifier(event["packet"]),
+                      open=[], settled=[], released=[], seq=0, over=False)
+    room = dict(meeting=meeting, seats=seats, packet=identifier(event["packet"]),
                 deadline=now + seconds, phase="initial", rounds={"initial": {}}, done=[],
                 left={}, required=required, gate="required" if gate else "implicit",
                 verdict=None, ended=None, budget=budget, aliases=aliases,
                 require_evidence=require_evidence)
+    if aliases:
+        room["mask_key"] = secrets.token_hex(16)    # chair-only; never leaves the DB row
+    return room
 
 
 def _expire(room, now):
@@ -635,8 +712,10 @@ def demo_staged():
                             budget=dict(max_calls=4, max_input_tokens=9000, max_output_tokens=2000)))
         for seat in seats:
             call = dict(seat=seat, phase="initial", input_tokens=2000, output_tokens=500)
-            step(db, dict(meeting="demo", reserve=call))
-            step(db, dict(meeting="demo", settle=dict(call, input_tokens=1800, output_tokens=420)))
+            held = step(db, dict(meeting="demo", reserve=call))["budget"]["open"]
+            rid = next(r["reservation"] for r in held if r["seat"] == seat)
+            step(db, dict(meeting="demo", settle=dict(call, input_tokens=1800, output_tokens=420,
+                                                      reservation=rid)))
             yield step(db, dict(base, phase="initial", seat=seat, ref=f"initial-{seat}"))
         yield step(db, dict(meeting="demo", verdict="async_close", reason="agree-no-counterexample"))
 

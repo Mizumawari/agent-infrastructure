@@ -23,7 +23,8 @@ c() { python3 -m agentinfra.council --db "$d/rehearsal.db" "$1"; }
 c '{"meeting":"m1","packet":"v1","seats":["a","b","c"],"seconds":900,"gate":true,"required":["a"],
     "budget":{"max_calls":9,"max_input_tokens":60000,"max_output_tokens":8000}}'
 c '{"meeting":"m1","reserve":{"seat":"a","phase":"initial","input_tokens":4000,"output_tokens":600}}'
-c '{"meeting":"m1","settle":{"seat":"a","phase":"initial","input_tokens":3712,"output_tokens":540}}'
+# ↑ 返る view の budget.open[].reservation（例 "rsv-1"）を精算・解放に使う
+c '{"meeting":"m1","settle":{"seat":"a","phase":"initial","input_tokens":3712,"output_tokens":540,"reservation":"rsv-1"}}'
 c '{"meeting":"m1","packet":"v1","phase":"initial","seat":"a","ref":"a1","digest":"<sha256>"}'
 # … b, c も同様。全員そろうと phase=gate
 c '{"meeting":"m1","verdict":"async_close","reason":"agree-no-counterexample"}'
@@ -33,14 +34,14 @@ c '{"meeting":"m1","verdict":"async_close","reason":"agree-no-counterexample"}'
 
 | 種類 | 形 | 備考 |
 |---|---|---|
-| 作成 | `{meeting, packet, seats, seconds, [gate], [required], [budget], [anonymize], [aliases], [require_evidence], [source]}` | 2〜5席、1〜1800秒。`chair` は席名に使えない。`anonymize: true`（または明示 `aliases`）で参加者ビューの席名・ref を仮名化。`require_evidence: true` で `final` の `revise`/`withdraw` に根拠 `evidence_ref` を必須化。同一内容の再作成も拒否（従来どおり） |
+| 作成 | `{meeting, packet, seats, seconds, [gate], [required], [budget], [anonymize], [aliases], [require_evidence], [source]}` | 2〜5席、1〜1800秒。`chair` は席名に使えない。席名・仮名は53字以内（生成される ref `<名前>-<段階>-<16桁>` を常に80字以内に収めるため。作成時に受理した名前から作った ref は必ず使える）。`anonymize: true`（または明示 `aliases`）で参加者ビューの席名・ref を仮名化。`require_evidence: true` で `final` の `revise`/`withdraw` に根拠 `evidence_ref` を必須化。同一内容の再作成も拒否（従来どおり） |
 | 提出 | `{meeting, packet, phase, seat, ref, [digest], [source], reply_to｜no_objection｜decision, [evidence_ref]}` | challenge は `reply_to`（initial 提出済みの他席）か `no_objection: true` のどちらか。final は任意で公開済み `initial`/`challenge` の `evidence_ref` を記録可能 |
 | ゲート判定 | `{meeting, verdict: escalate｜async_close, reason, [source]}` | `phase=gate` のときだけ。議長自身の未精算 `gate` 予約が残っている間は拒否。1回限り、同一内容の再送は冪等、内容違いは拒否 |
 | 離脱 | `{meeting, seat, leave: absent｜declined, [phase], [source]}` | absent は議長確定、declined は席自身（合図経由で来る）。`phase` は declined では必須・absent では指定不可。declined は直接 API でも合図経由でも、現在の段階かつその席が未回答のときだけ受理（phase 省略・古い段階・gate 中・提出済み席の辞退は拒否）。提出済み席の離脱は議長確定の absent で扱う |
 | 終了 | `{meeting, command: abort｜close, [reason], [source]}` | abort→`aborted`、close→`closed`（`ended=chair_close`） |
-| 予約 | `{meeting, reserve: {seat, phase, input_tokens, output_tokens}}` | `seat` は席名か `chair`。現在の段階かつ未回答の席のみ |
-| 精算 | `{meeting, settle: {…同形…}}` | 実消費を記録。終端後も可（実行中だった呼出しの記録用） |
-| 予約解放 | `{meeting, release: {seat, phase}}` | 未実行の予約を `used.calls` を増やさず解放（`settled` にも積まないため提出根拠には使えない）。終端後も可。監査表に `release` を記録 |
+| 予約 | `{meeting, reserve: {seat, phase, input_tokens, output_tokens}}` | `seat` は席名か `chair`。現在の段階かつ未回答の席のみ。会議内で一意の予約ID（`rsv-<連番>`、再発行なし）を発行し、view の `budget.open[].reservation` と監査表の `ref` 列に出す |
+| 精算 | `{meeting, settle: {seat, phase, input_tokens, output_tokens, reservation}}` | 実消費を記録。予約IDで照合（席・段階も一致必須）。終端後も可（実行中だった呼出しの記録用）。同じIDで同じ消費量の再送は冪等、消費量違い・解放済みIDは拒否 |
+| 予約解放 | `{meeting, release: {seat, phase, reservation}}` | 未実行の予約を `used.calls` を増やさず解放（`settled` にも積まないため提出根拠には使えない）。予約IDで照合するので、古い解放の遅延再送が同じ（席・段階）の新しい予約を消すことはない（解放済みIDの再送は冪等、精算済みIDは拒否）。終端後も可。監査表に `release` を記録 |
 | 照会 | `{meeting}` | 期限判定もここで行う（遅延評価） |
 
 `source` は元になった合図の event_id（`[A-Za-z0-9_.:-]{1,100}`）。監査表に残る。
@@ -64,7 +65,8 @@ initial ──全員提出──► gate ──verdict=async_close──► asyn
 - 回答本文は `SealedStore(root)` に置く。ディレクトリ 0700、ファイル 0600、所有者以外・グループ/他者権限つきの既存ディレクトリは拒否。ファイルは O_EXCL で1回だけ書き、同じ ref に別内容を書こうとすると拒否。読むたびに sha256 を再照合し、提出後の書き換えを検知する。
 - council 側の提出エントリは `{ref, digest}`。同じ枠への digest 違いの再提出、既使用 ref の再利用は拒否。
 - `published` は完了した段階だけ。進行中の段階の ref・digest・席の有無は view にもエラー文にも出さない（`pending` は未提出席の名前のみ）。
-- 匿名化（`anonymize: true` または明示 `aliases`）を有効にした場合、`participant_view(state)` は会議終了まで公開済み段階の席名・`reply_to`・`ref` プレフィックスを会議固有の仮名へ置換して返す（終了後は監査用に実席名と対応表を開示）。
+- 匿名化（`anonymize: true` または明示 `aliases`）を有効にした場合、`participant_view(state)` は会議終了まで公開済み段階の席名・`reply_to` を会議固有の仮名へ置換し、`ref` を**会議固有の不透明参照ID**（`<仮名>-<段階>-<HMAC-SHA256(会議鍵, 段階‖議長ref) 先頭16桁>`）に置き換え、`digest` は出さない（終了後は監査用に実席名・digest・対応表を開示）。会議鍵 `mask_key` は作成時に乱数で作り DB 行だけに置く（view・参加者ビューには出さない。議長 view には変換表 `masked_refs` だけを載せる）。既知の本文の sha256 を計算しても仮名・ref と照合できない。
+- 匿名化の残存リスク（仕様として許容、完全には消せない）: (1) **2席会議では自分の仮名が分かれば相手の仮名は消去法で確定する**（仮名の数が2つしかないため。対応する本文の中身から誰かを推測することも防げない）。(2) 本文そのもの（文体・内容）、`reply_to` の向き、提出順やタイミングを議長経由で知り得る場合はそこから推測できる。(3) 終了後は設計どおり全開示する。(4) DB・`SealedStore` を読める者には匿名性なし。強い匿名性が要るなら3席以上で使い、本文の配布時も ref は参加者ビューの不透明IDだけを使うこと。
 
 ### 2. 発信元認証（`council_signal.py`）
 - 依頼: `request_event_id(meeting, phase, seat)` = `council:<meeting>:<phase>:<seat>`（決め打ちなので再送はサーバー側で重複扱い。100字以内）。`request_signal` は `review.requested`、`to=<seat>`、`ref=<packet>`、root（caused_by なし）。`requests_for(view)` は現在の段階の未提出席の分だけ作る。
@@ -73,7 +75,7 @@ initial ──全員提出──► gate ──verdict=async_close──► asyn
 - 席は合図の `from`（サーバーがトークンから付ける）から取る。本文や summary に書かれた席名は使わない。
 - **council の ref は議長が発行**: `issue_ref(seat, phase, sha256)` = `<seat>-<phase>-<sha256先頭16桁>`。合図の `ref` は置き場キーにしか使わず、状態機械に届く ref は外部から指定できない。これで旧版の「receipt already used」による ref 推測オラクルは合図経路では成立しない（席名が ref に入るので、同じ本文でも席ごとに別 ref）。
 - 段階の照合: 辞退も回答も依頼の段階を保ったまま `council.step` へ渡し、現在の段階・未回答席と照合する。非活性段階の提出は内容（`reply_to` など）より先に拒否し、エラー文で他席の提出有無が分からないようにする。
-- 取り込み `ingest(db, store, signal, fetch, chair=, meeting=, issued=)`（`issued` 必須）: 検証→`to_council_event`（匿名化時は仮名・仮名refを解決）→`council.check` による読取専用事前検証→`fetch(置き場キー)` で本文取得→sha256 照合→`SealedStore.put`→`council.step`。拒否される回答（期限切れ・未予算・競合等）は `SealedStore` へ孤立ファイルを残さない。ack は処理完了後に呼び出し側が行う。
+- 取り込み `ingest(db, store, signal, fetch, chair=, meeting=, issued=)`（`issued` 必須）: 検証→`to_council_event`（匿名化時は仮名・仮名refを解決。終端後も解決するので、匿名会議の中止・終了後の同一回答の冪等再送も成功する）→`council.check` による読取専用事前検証（明らかに拒否される回答は `fetch` もしない）→`fetch(置き場キー)` で本文取得→sha256 照合→**DBごとの排他ロック（`<db>.ingest.lock`、待機型 flock）の中で** `SealedStore` 保存→`council.step`。`check` と `step` の間に状態が変わった場合（期限到来・競合提出・`fetch` 内からの別の取り込みなど）は `step` が拒否し、**この呼出しが新規に作った本文ファイル（と空になった会議ディレクトリ）を回収する**。保証の範囲: `ingest` 経由で拒否された回答の本文は残らない。以前から保存済みの本文（既登録回答・過去の異常終了の残り）は消さない。保存後・`step` 確定前にプロセスが異常終了した場合は、保存済みで未登録の本文が残る可能性はある（その場合も DB 側は未登録のまま）。ack は処理完了後に呼び出し側が行う。
 
 ### 3. 離脱
 - `left[seat] = {status, phase}`。status は `absent`（議長確定）・`declined`（席自身）・`interrupted`（期限切れ時に未回答だった席を議長が自動記録）。
@@ -84,6 +86,7 @@ initial ──全員提出──► gate ──verdict=async_close──► asyn
 ### 4. 予算
 - 作成時 `budget={max_calls, max_input_tokens, max_output_tokens}`（3つとも必須、正の整数）。
 - 呼出し前に `reserve`（見積り）。**未精算の予約も上限に算入**し、予約込みで1軸でも超えるなら拒否。同じ（席・段階）の未精算予約が既にあれば拒否（精算後の再試行は新しい予約＝もう1呼出し）。
+- `reserve` は予約ID（`rsv-<連番>`）を発行する。`settle`/`release` は予約IDで照合し、ID・席・段階のどれかが合わなければ拒否（世代の取り違え防止）。
 - 呼出し後に `settle`（実消費）。対応する予約がない・他席・他段階の精算は拒否。実消費で上限を超えたら `halted_budget`（`budget.over=true`）。呼出し実行前に辞退・中止となった未実行予約は `release` で `used.calls` を消費せず解放できる（ただし `settled` には入らない）。
 - 予算つき会議では、提出に「その（席・段階）の未使用の精算済み呼出し」を1件消費させ、同じ（席・段階）に未精算の予約が残っていれば拒否（再予約→精算前の提出や、過去の精算の使い回しを防ぐ）。回答済みの席への予約も拒否。議長ゲート判定も未精算の `chair`/`gate` 予約が残っていれば拒否する。
 - 枠不足時は延期・縮小。有料APIへの自動フォールバックはこのモジュールには存在しない（呼出し自体をしない）。
@@ -105,7 +108,8 @@ initial ──全員提出──► gate ──verdict=async_close──► asyn
 - 置き場（席が本文を書く議長専用の受け口）の実体は未実装。`fetch` は呼び出し側が渡す。DB と `SealedStore` を直接読める人に対しては秘匿性なし。席が議長と同じ OS ユーザーで保存領域を共有する場合、0700/0600 だけでは秘匿を保証できない（実席校正の前に議長専用受け口と席間のアクセス分離を確認する）。
 - 外部席（`ext:<client>`）は `:` を含むため席名に使えない。Gemini 等は初回試験の対象外か議長の手入力。
 - 期限は会議全体で1つ（段階別期限なし）、判定は遅延評価で、照会しないと発火しない。秒は整数切り捨て。
-- 精算・予約解放の再送は冪等でない（2回目は「予約なし」で拒否）。異常終了後は view の `budget.open` を見てから再試行する。
+- 精算・予約解放は予約IDつきなら再送しても冪等（同じ消費量の精算・解放済みの解放）。異常終了後は view の `budget.open` を見てから再試行する。
+- **予約IDの移行（後方互換）**: 予約IDの導入前に作られた DB 行は、読み込み時に未精算の予約へ新しいIDを振り（`budget.seq`・`budget.released` も補完し、次の `step` で保存）、旧精算記録はIDなしのまま提出根拠として使える。旧形式（`reservation` なし）の `settle`/`release` は**拒否する**（受け入れると古い解放の再送で新しい予約を消せる問題が残るため）。移行手順: 旧版で予約中の会議は、照会 `{meeting}` で `budget.open[].reservation` を読み、そのIDを付けて精算・解放し直す。仮名の会議鍵が無い旧匿名化行も同様に読み込み時に鍵を作る。
 - トークン数は呼び出し側の申告。実測の正しさはこのモジュールでは保証しない。
 - 段階別トークン上限、複数対象への `reply_to`、再招集回数上限（`parent_meeting`/`generation`）は未対応。
 

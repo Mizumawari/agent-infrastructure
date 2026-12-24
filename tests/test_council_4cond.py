@@ -5,6 +5,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 
 from agentinfra import council_signal as cs
 from agentinfra.council import audit_log, chair_lock, step
@@ -36,6 +37,20 @@ class Base(unittest.TestCase):
 
     def submit(self, seat, phase="initial", **extra):
         return self.send(dict(self.base, phase=phase, seat=seat, ref=f"{phase}-{seat}", **extra))
+
+    def rid(self, seat, phase="initial", meeting="m"):
+        """Id of the currently open reservation of (seat, phase), or a never-issued id."""
+        state = self.send(dict(meeting=meeting))
+        return next((r["reservation"] for r in state["budget"]["open"]
+                     if (r["seat"], r["phase"]) == (seat, phase)), "rsv-none")
+
+    def settle_open(self, meeting, call):
+        return self.send(dict(meeting=meeting, settle=dict(
+            call, reservation=self.rid(call["seat"], call["phase"], meeting))))
+
+    def release_open(self, meeting, seat, phase):
+        return self.send(dict(meeting=meeting, release=dict(
+            seat=seat, phase=phase, reservation=self.rid(seat, phase, meeting))))
 
 
 class SealedBase(Base):
@@ -251,7 +266,7 @@ class Budget(Base):
         return self.send(dict(self.m, reserve=dict(seat=seat, phase=phase, input_tokens=i, output_tokens=o)))
 
     def settle(self, seat, phase="initial", i=300, o=100):
-        return self.send(dict(self.m, settle=dict(seat=seat, phase=phase, input_tokens=i, output_tokens=o)))
+        return self.settle_open("m", dict(seat=seat, phase=phase, input_tokens=i, output_tokens=o))
 
     def test_reservation_over_limit_refused(self):
         self.reserve("a")
@@ -478,11 +493,11 @@ class CodexCounterexamples(SealedBase):
                        budget=dict(max_calls=9, max_input_tokens=9000, max_output_tokens=900)))
         call = dict(seat="a", phase="initial", input_tokens=10, output_tokens=5)
         self.send(dict(meeting="m2", reserve=call))
-        self.send(dict(meeting="m2", settle=call))
+        self.settle_open("m2", call)
         self.send(dict(meeting="m2", reserve=call))               # retry reservation
         submit = dict(meeting="m2", packet="pk1", phase="initial", seat="a", ref="i-a")
         self.assertRaises(ValueError, self.send, submit)          # retry not settled yet
-        self.send(dict(meeting="m2", settle=call))
+        self.settle_open("m2", call)
         state = self.send(submit)
         self.assertEqual((state["pending"], state["budget"]["open"]), (["b", "c"], []))
         self.assertRaises(ValueError, self.send, dict(meeting="m2", reserve=call))  # already answered
@@ -490,7 +505,7 @@ class CodexCounterexamples(SealedBase):
         b = dict(call, seat="b")
         self.assertRaises(ValueError, self.send, dict(submit, seat="b", ref="i-b"))
         self.send(dict(meeting="m2", reserve=b))
-        self.send(dict(meeting="m2", settle=b))
+        self.settle_open("m2", b)
         self.assertEqual(self.send(dict(submit, seat="b", ref="i-b"))["pending"], ["c"])
 
     def test_5_audit_rows_cannot_be_replaced(self):
@@ -635,18 +650,18 @@ class GeminiHardeningAndEvidence(SealedBase):
         for s in self.seats:
             call = dict(seat=s, phase="initial", input_tokens=100, output_tokens=20)
             self.send(dict(meeting="mg", reserve=call))
-            self.send(dict(meeting="mg", settle=call))
+            self.settle_open("mg", call)
             self.send(dict(meeting="mg", packet="pk1", phase="initial", seat=s, ref=f"i-{s}"))
         # Chair reserves a gate call; verdict must wait until settled or released.
         self.send(dict(meeting="mg", reserve=dict(seat="chair", phase="gate", input_tokens=50, output_tokens=10)))
         self.assertRaises(ValueError, self.send, dict(meeting="mg", verdict="async_close", reason="agree"))
         # Release frees budget without burning max_calls and records audit row.
-        state = self.send(dict(meeting="mg", release=dict(seat="chair", phase="gate")))
+        state = self.release_open("mg", "chair", "gate")
         self.assertEqual(state["budget"]["open"], [])
         self.assertEqual(state["budget"]["used"]["calls"], 3)
         self.assertEqual(audit_log(self.db, "mg")[-1]["kind"], "release")
         # Double release refused; verdict now succeeds.
-        self.assertRaises(ValueError, self.send, dict(meeting="mg", release=dict(seat="chair", phase="gate")))
+        self.assertRaises(ValueError, self.release_open, "mg", "chair", "gate")
         state = self.send(dict(meeting="mg", verdict="async_close", reason="agree"))
         self.assertEqual(state["phase"], "async_closed")
 
@@ -654,12 +669,12 @@ class GeminiHardeningAndEvidence(SealedBase):
         self.send(dict(meeting="mr", packet="pk1", seats=self.seats, seconds=600,
                        budget=dict(max_calls=2, max_input_tokens=1000, max_output_tokens=100)))
         self.send(dict(meeting="mr", reserve=dict(seat="a", phase="initial", input_tokens=100, output_tokens=10)))
-        self.send(dict(meeting="mr", release=dict(seat="a", phase="initial")))
+        self.release_open("mr", "a", "initial")
         self.assertRaises(ValueError, self.send,
                           dict(meeting="mr", packet="pk1", phase="initial", seat="a", ref="i-a"))
         self.send(dict(meeting="mr", reserve=dict(seat="b", phase="initial", input_tokens=100, output_tokens=10)))
         self.send(dict(meeting="mr", command="abort", reason="stop"))
-        state = self.send(dict(meeting="mr", release=dict(seat="b", phase="initial")))
+        state = self.release_open("mr", "b", "initial")
         self.assertEqual(state["budget"]["open"], [])
         self.assertEqual(state["budget"]["used"]["calls"], 0)
 
@@ -756,3 +771,208 @@ class GeminiHardeningAndEvidence(SealedBase):
         self.assertEqual((state["phase"], state["ended"]), ("closed", "complete"))
         self.assertEqual(state["published"]["final"]["a"]["evidence_ref"], "c-b")
         self.assertEqual(state["published"]["final"]["b"]["evidence_ref"], "i-c")
+
+
+class CodexPR26Review(SealedBase):
+    """Regressions for the Codex review of PR #26 (2026-12-24)."""
+
+    def sealed(self, meeting):
+        path = f"{self.dir}/sealed/{meeting}"
+        return sorted(os.listdir(path)) if os.path.exists(path) else []
+
+    def test_1a_expiry_between_check_and_step_removes_new_body(self):
+        ticks = iter([699, 699, 700])          # step(view), check pass; final step sees the deadline
+        sig = self.reply("a", b"just too late")
+        with self.assertRaisesRegex(ValueError, "expired"):
+            cs.ingest(self.db, self.store, sig, self.drop.__getitem__, chair=CHAIR, meeting="m",
+                      issued=self.issued, clock=lambda: next(ticks))
+        self.assertEqual(self.sealed("m"), [])
+        self.assertFalse(os.path.exists(self.dir + "/sealed/m"))
+        state = self.send(self.m)
+        self.assertEqual((state["phase"], state["partial"]), ("expired", {}))
+
+    def test_1b_competing_answer_inside_fetch_leaves_one_body(self):
+        first, second = b"answer one", b"answer two"
+        inner = self.reply("a", second, event_id="r-a-2")
+
+        def racing_fetch(locator):
+            if locator == "drop-a-initial" and not self.sealed("m"):
+                self.drop[locator] = second
+                self.ingest(inner)                 # competing submission lands first
+                self.drop[locator] = first
+            return self.drop[locator]
+
+        outer = self.reply("a", first)
+        self.drop["drop-a-initial"] = first
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            cs.ingest(self.db, self.store, outer, racing_fetch, chair=CHAIR, meeting="m",
+                      issued=self.issued, clock=lambda: self.now)
+        recorded = cs.issue_ref("a", "initial", sha(second))
+        self.assertEqual(self.sealed("m"), [recorded])
+        self.assertEqual(self.store.get("m", recorded, sha(second)), second)
+
+    def test_1c_previously_sealed_body_is_never_removed(self):
+        body = b"sealed earlier"
+        ref = cs.issue_ref("a", "initial", sha(body))
+        self.store.put("m", ref, body)          # e.g. left by an earlier crash
+        ticks = iter([699, 699, 700])
+        with self.assertRaises(ValueError):
+            cs.ingest(self.db, self.store, self.reply("a", body), self.drop.__getitem__,
+                      chair=CHAIR, meeting="m", issued=self.issued, clock=lambda: next(ticks))
+        self.assertEqual(self.sealed("m"), [ref])
+
+    def test_2_stale_release_cannot_erase_a_newer_reservation(self):
+        self.send(dict(meeting="mb", packet="pk1", seats=self.seats, seconds=600,
+                       budget=dict(max_calls=3, max_input_tokens=1000, max_output_tokens=100)))
+        call = dict(seat="a", phase="initial", input_tokens=100, output_tokens=10)
+        r1 = self.send(dict(meeting="mb", reserve=call))["budget"]["open"][0]["reservation"]
+        stale = dict(meeting="mb", release=dict(seat="a", phase="initial", reservation=r1))
+        self.send(stale)
+        r2 = self.send(dict(meeting="mb", reserve=call))["budget"]["open"][0]["reservation"]
+        self.assertNotEqual(r1, r2)
+        state = self.send(stale)                                   # delayed resend: no-op
+        self.assertEqual([r["reservation"] for r in state["budget"]["open"]], [r2])
+        settle = dict(meeting="mb", settle=dict(call, input_tokens=90, reservation=r2))
+        state = self.send(settle)
+        self.assertEqual((state["budget"]["used"]["calls"], state["budget"]["open"]), (1, []))
+        self.assertEqual(self.send(settle)["budget"]["used"]["calls"], 1)   # resend: no-op
+        bad = [dict(call, input_tokens=91, reservation=r2),               # same id, other usage
+               dict(call, reservation=r1),                                # released id
+               dict(call, seat="b", reservation=r2),                      # other seat's id
+               dict(call, reservation="rsv-99"),                          # never issued
+               dict(call)]                                                # id missing
+        for value in bad:
+            with self.subTest(value=value):
+                self.assertRaises(ValueError, self.send, dict(meeting="mb", settle=value))
+        for value in (dict(seat="a", phase="initial", reservation=r2),   # already settled
+                      dict(seat="a", phase="initial")):                   # id missing
+            with self.subTest(value=value):
+                self.assertRaises(ValueError, self.send, dict(meeting="mb", release=value))
+        kinds = [(r["kind"], r["ref"]) for r in audit_log(self.db, "mb")
+                 if r["kind"] in ("reserve", "release", "settle")]
+        self.assertEqual(kinds, [("reserve", r1), ("release", r1), ("reserve", r2), ("settle", r2)])
+        state = self.send(dict(meeting="mb", packet="pk1", phase="initial", seat="a", ref="i-a"))
+        self.assertNotIn("a", state["pending"])                          # r2 funds the answer
+
+    def test_2b_legacy_open_reservations_get_ids(self):
+        self.send(dict(meeting="ml", packet="pk1", seats=self.seats, seconds=600,
+                       budget=dict(max_calls=3, max_input_tokens=1000, max_output_tokens=100)))
+        call = dict(seat="a", phase="initial", input_tokens=100, output_tokens=10)
+        self.send(dict(meeting="ml", reserve=call))
+        with closing(sqlite3.connect(self.db)) as conn, conn:     # rewrite as a pre-id row
+            room = json.loads(conn.execute("SELECT body FROM council_shadow_v1 WHERE id='ml'")
+                              .fetchone()[0])
+            b = room["budget"]
+            del b["seq"], b["released"]
+            for r in b["open"]:
+                del r["id"]
+            conn.execute("UPDATE council_shadow_v1 SET body=? WHERE id='ml'", (json.dumps(room),))
+        rid = self.rid("a", meeting="ml")
+        self.assertRegex(rid, r"^rsv-\d+$")
+        self.assertEqual(self.rid("a", meeting="ml"), rid)                 # persisted, stable
+        state = self.send(dict(meeting="ml", settle=dict(call, reservation=rid)))
+        self.assertEqual(state["budget"]["used"]["calls"], 1)
+
+    def test_3_long_alias_and_seat_names(self):
+        from agentinfra.council import NAME_MAX, participant_view
+        self.assertEqual(NAME_MAX, 53)
+        seats = ["s" * 53, "b"]
+        for bad in (dict(seats=["s" * 54, "b"]),
+                    dict(seats=["a", "b"], aliases={"a": "x" * 54, "b": "y"})):
+            with self.subTest(bad=bad):
+                self.assertRaises(ValueError, self.send,
+                                  dict(meeting="mz", packet="pk1", seconds=600, **bad))
+        aliases = {seats[0]: "x" * 53, "b": "y" * 53}
+        self.send(dict(meeting="ml", packet="pk1", seats=seats, seconds=600, aliases=aliases,
+                       require_evidence=True))
+        issued = {cs.request_event_id("ml", p, s) for p in ("initial", "challenge", "final")
+                  for s in seats}
+
+        def go(seat, body, phase, tail=""):
+            sig = self.reply(seat, body, phase, tail,
+                             caused_by=cs.request_event_id("ml", phase, seat))
+            return cs.ingest(self.db, self.store, sig, self.drop.__getitem__, chair=CHAIR,
+                             meeting="ml", issued=issued, clock=lambda: self.now)
+
+        go(seats[0], b"i0", "initial")
+        go("b", b"ib", "initial")
+        go(seats[0], b"c0", "challenge", " reply_to=" + "y" * 53)
+        state = go("b", b"cb", "challenge", " reply_to=" + "x" * 53)
+        ref = participant_view(state)["published"]["challenge"]["x" * 53]["ref"]
+        self.assertGreater(len(ref), 70)
+        go("b", b"fb", "final", " decision=revise evidence_ref=" + ref)
+        state = go(seats[0], b"f0", "final", " decision=keep")
+        self.assertEqual(state["phase"], "closed")
+        self.assertEqual(state["published"]["final"]["b"]["evidence_ref"],
+                         state["published"]["challenge"][seats[0]]["ref"])
+
+    def test_4_resend_after_abort_in_anonymized_meeting(self):
+        aliases = {"a": "peer-x", "b": "peer-y", "c": "peer-z"}
+        self.send(dict(meeting="ma", packet="pk1", seats=self.seats, seconds=600, aliases=aliases))
+        issued = {cs.request_event_id("ma", p, s) for p in ("initial", "challenge", "final")
+                  for s in self.seats}
+        go = lambda sig: cs.ingest(self.db, self.store, sig, self.drop.__getitem__, chair=CHAIR,
+                                   meeting="ma", issued=issued, clock=lambda: self.now)
+        for s in self.seats:
+            go(self.reply(s, f"i-{s}".encode(), caused_by=cs.request_event_id("ma", "initial", s)))
+        ch = self.reply("a", b"ch-a", "challenge", " reply_to=peer-y",
+                        caused_by=cs.request_event_id("ma", "challenge", "a"))
+        go(ch)
+        self.assertEqual(go(ch)["phase"], "challenge")               # resend while open
+        self.send(dict(meeting="ma", command="abort", reason="stop"))
+        state = go(ch)                                               # resend after abort
+        self.assertEqual(state["phase"], "aborted")
+        self.assertEqual(state["partial"]["challenge"]["a"]["reply_to"], "b")
+        other = self.reply("a", b"ch-a", "challenge", " reply_to=peer-z", event_id="r-a-x",
+                           caused_by=cs.request_event_id("ma", "challenge", "a"))
+        self.assertRaisesRegex(ValueError, "aborted, input rejected", go, other)
+
+        # final in progress aborted: a masked evidence_ref still resolves on resend
+        self.send(dict(meeting="mf", packet="pk1", seats=["a", "b"], seconds=600,
+                       aliases={"a": "peer-x", "b": "peer-y"}))
+        issued |= {cs.request_event_id("mf", p, s) for p in ("initial", "challenge", "final")
+                   for s in ("a", "b")}
+        gf = lambda sig: cs.ingest(self.db, self.store, sig, self.drop.__getitem__, chair=CHAIR,
+                                   meeting="mf", issued=issued, clock=lambda: self.now)
+        for s, t in (("a", "peer-y"), ("b", "peer-x")):
+            gf(self.reply(s, f"fi-{s}".encode(), caused_by=cs.request_event_id("mf", "initial", s)))
+        for s, t in (("a", "peer-y"), ("b", "peer-x")):
+            state = gf(self.reply(s, f"fc-{s}".encode(), "challenge", " reply_to=" + t,
+                                  caused_by=cs.request_event_id("mf", "challenge", s)))
+        from agentinfra.council import participant_view
+        mref = participant_view(state)["published"]["challenge"]["peer-y"]["ref"]
+        fin = self.reply("a", b"ff-a", "final", " decision=revise evidence_ref=" + mref,
+                         caused_by=cs.request_event_id("mf", "final", "a"))
+        gf(fin)
+        self.send(dict(meeting="mf", command="abort"))
+        self.assertEqual(gf(fin)["phase"], "aborted")
+
+    def test_5_participant_view_hides_digests_and_body_derived_refs(self):
+        from agentinfra.council import participant_view, resolve_participant_ref
+        aliases = {"a": "peer-x", "b": "peer-y"}
+        refs = []
+        for meeting in ("m5", "m6"):                                 # same bodies, two meetings
+            self.send(dict(meeting=meeting, packet="pk1", seats=["a", "b"], seconds=600,
+                           aliases=aliases))
+            issued = {cs.request_event_id(meeting, "initial", s) for s in ("a", "b")}
+            for s in ("a", "b"):
+                state = cs.ingest(self.db, self.store,
+                                  self.reply(s, f"known-{s}".encode(),
+                                             caused_by=cs.request_event_id(meeting, "initial", s)),
+                                  self.drop.__getitem__, chair=CHAIR, meeting=meeting,
+                                  issued=issued, clock=lambda: self.now)
+            pv = participant_view(state)
+            blob = json.dumps(pv)
+            with closing(sqlite3.connect(self.db)) as conn:
+                key = json.loads(conn.execute("SELECT body FROM council_shadow_v1 WHERE id=?",
+                                              (meeting,)).fetchone()[0])["mask_key"]
+            self.assertNotIn(key, json.dumps(state))                 # key never leaves the DB
+            for s in ("a", "b"):
+                digest = sha(f"known-{s}".encode())
+                self.assertNotIn(digest[:16], blob)
+                self.assertNotIn("digest", blob)
+            entry = pv["published"]["initial"]["peer-x"]
+            self.assertEqual(resolve_participant_ref(state, entry["ref"]),
+                             state["published"]["initial"]["a"]["ref"])
+            refs.append(entry["ref"])
+        self.assertNotEqual(refs[0], refs[1])
