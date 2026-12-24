@@ -71,13 +71,16 @@ def parse_summary(summary):
     return out
 
 
-def verify_reply(signal, *, chair, meeting, packet, seats, issued=None):
+def verify_reply(signal, *, chair, meeting, packet, seats, issued):
     """Check a reply signal and return its normalized content, or raise ValueError.
 
     sender in seats; addressed to the chair only; caused_by is this meeting's request to
-    that same sender (and, if given, one the chair actually issued); packet matches; an
-    answer carries a sha256 and a locator for the chair-only drop.
+    that same sender and one the chair actually issued (`issued` is mandatory); packet
+    matches; an answer carries a sha256 and a locator for the chair-only drop. Whether the
+    request is still the seat's pending round is checked by council.step (phase is kept).
     """
+    if isinstance(issued, (str, bytes)) or not hasattr(issued, "__contains__"):
+        raise ValueError("issued request ids are required")
     if not isinstance(signal, dict) or signal.get("type") != REPLY_TYPE:
         raise ValueError("expected a job.done reply")
     sender = signal.get("from")
@@ -87,7 +90,7 @@ def verify_reply(signal, *, chair, meeting, packet, seats, issued=None):
         raise ValueError("reply must be addressed to the chair only")
     caused_by = signal.get("caused_by")
     phases = [p for p in ROUNDS if request_event_id(meeting, p, sender) == caused_by]
-    if not phases or (issued is not None and caused_by not in issued):
+    if not phases or caused_by not in issued:
         raise ValueError("caused_by is not a request to this seat")
     fields = parse_summary(signal.get("summary"))
     if fields.get("packet") != packet:
@@ -117,7 +120,8 @@ def verify_reply(signal, *, chair, meeting, packet, seats, issued=None):
 def to_council_event(reply, *, meeting, packet):
     """Council command for a verified reply. The ref is issued here, never taken from the signal."""
     if reply["kind"] == "declined":
-        return dict(meeting=meeting, seat=reply["seat"], leave="declined", source=reply["source"])
+        return dict(meeting=meeting, seat=reply["seat"], leave="declined", phase=reply["phase"],
+                    source=reply["source"])
     event = dict(meeting=meeting, packet=packet, phase=reply["phase"], seat=reply["seat"],
                  ref=issue_ref(reply["seat"], reply["phase"], reply["sha256"]),
                  digest=reply["sha256"], source=reply["source"])
@@ -183,7 +187,7 @@ class SealedStore:
         return body
 
 
-def ingest(db, store, signal, fetch, *, chair, meeting, issued=None, clock=time.time):
+def ingest(db, store, signal, fetch, *, chair, meeting, issued, clock=time.time):
     """Verify a reply signal, seal its body, and record it. `fetch(locator) -> bytes` reads the
     seat's private drop; it is the caller's I/O. Returns the council view."""
     state = council.step(db, dict(meeting=meeting), clock=clock)

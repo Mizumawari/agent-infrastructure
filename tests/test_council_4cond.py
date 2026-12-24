@@ -199,7 +199,9 @@ class Departure(Base):
         signal = dict(event_id="r-c", type="job.done", to=CHAIR, ref="none",
                       summary="council/v1 packet=pk1 declined",
                       caused_by=cs.request_event_id("m", "initial", "c"), **{"from": "c"})
-        state = cs.ingest(self.db, store, signal, None, chair=CHAIR, meeting="m", clock=lambda: self.now)
+        issued = {cs.request_event_id("m", "initial", "c")}
+        state = cs.ingest(self.db, store, signal, None, chair=CHAIR, meeting="m", issued=issued,
+                          clock=lambda: self.now)
         self.assertEqual(state["left"]["c"]["status"], "declined")
         self.assertEqual(audit_log(self.db, "m")[-1]["source_event_id"], "r-c")
 
@@ -403,3 +405,103 @@ class NoObjectionAndAudit(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CodexCounterexamples(SealedBase):
+    """Regressions for the 2026-12-24 Codex verification counterexamples (one test each)."""
+
+    def decline(self, seat, phase="initial", **over):
+        signal = dict(event_id=f"d-{seat}-{phase}", type="job.done", to=CHAIR, ref="none",
+                      summary="council/v1 packet=pk1 declined",
+                      caused_by=cs.request_event_id("m", phase, seat), **{"from": seat})
+        signal.update(over)
+        return signal
+
+    def test_1_unissued_decline_refused_and_issued_mandatory(self):
+        self.send(dict(self.m, command="abort"))  # fresh meeting with a required seat
+        self.send(dict(meeting="m2", packet="pk1", seats=self.seats, seconds=600, gate=True,
+                       required=["a"]))
+        signal = self.decline("a", "challenge", caused_by=cs.request_event_id("m2", "challenge", "a"))
+        issued = {cs.request_event_id("m2", "initial", s) for s in self.seats}
+        ingest = lambda sig, **kw: cs.ingest(self.db, self.store, sig, None, chair=CHAIR,
+                                             meeting="m2", clock=lambda: self.now, **kw)
+        self.assertRaises(ValueError, ingest, signal, issued=issued)
+        self.assertRaises(TypeError, ingest, signal)              # issued can no longer be omitted
+        self.assertRaises(ValueError, ingest, signal, issued=None)
+        state = self.send(dict(meeting="m2"))
+        self.assertEqual((state["phase"], state["left"]), ("initial", {}))
+
+    def test_2_stale_decline_after_submission_refused(self):
+        self.send(dict(self.m, command="abort"))
+        self.send(dict(meeting="m2", packet="pk1", seats=self.seats, seconds=600, gate=True,
+                       required=["a"]))
+        issued = {cs.request_event_id("m2", "initial", s) for s in self.seats}
+        ingest = lambda sig: cs.ingest(self.db, self.store, sig, self.drop.__getitem__, chair=CHAIR,
+                                       meeting="m2", issued=issued, clock=lambda: self.now)
+        for seat in self.seats:
+            ingest(self.reply(seat, seat.encode(), caused_by=cs.request_event_id("m2", "initial", seat)))
+        late = self.decline("a", caused_by=cs.request_event_id("m2", "initial", "a"))
+        self.assertRaises(ValueError, ingest, late)                # during gate
+        state = self.send(dict(meeting="m2"))
+        self.assertEqual((state["phase"], state["left"]), ("gate", {}))
+        # also refused while the round is still open but this seat already answered
+        self.send(dict(meeting="m3", packet="pk1", seats=self.seats, seconds=600, required=["a"]))
+        self.send(dict(meeting="m3", packet="pk1", phase="initial", seat="a", ref="i-a"))
+        for event in (dict(meeting="m3", seat="a", leave="declined", phase="initial"),
+                      dict(meeting="m3", seat="b", leave="declined", phase="challenge"),
+                      dict(meeting="m3", seat="b", leave="absent", phase="initial")):
+            with self.subTest(event):
+                self.assertRaises(ValueError, self.send, event)
+        state = self.send(dict(meeting="m3", seat="b", leave="declined", phase="initial"))
+        self.assertEqual(state["left"]["b"], dict(status="declined", phase="initial"))
+
+    def test_3_inactive_round_error_does_not_reveal_submissions(self):
+        self.ingest(self.reply("b", b"B"))  # b answered initial, c has not
+        errors = set()
+        for target in ("b", "c", "zz"):
+            try:
+                self.submit("a", "challenge", reply_to=target)
+            except ValueError as exc:
+                errors.add(str(exc))
+        self.assertEqual(errors, {"conflicting submission or inactive phase"})
+        for target in ("b", "c"):  # same via the signal path: unissued challenge request
+            signal = self.reply("a", b"x", "challenge", f" reply_to={target}")
+            try:
+                self.ingest(signal)
+            except ValueError as exc:
+                errors.add(str(exc))
+        self.assertEqual(len(errors - {"conflicting submission or inactive phase"}), 1)
+        self.assertEqual(self.send(self.m)["pending"], ["a", "c"])
+
+    def test_4_resubmission_needs_its_own_settled_call(self):
+        self.send(dict(meeting="m2", packet="pk1", seats=self.seats, seconds=600,
+                       budget=dict(max_calls=9, max_input_tokens=9000, max_output_tokens=900)))
+        call = dict(seat="a", phase="initial", input_tokens=10, output_tokens=5)
+        self.send(dict(meeting="m2", reserve=call))
+        self.send(dict(meeting="m2", settle=call))
+        self.send(dict(meeting="m2", reserve=call))               # retry reservation
+        submit = dict(meeting="m2", packet="pk1", phase="initial", seat="a", ref="i-a")
+        self.assertRaises(ValueError, self.send, submit)          # retry not settled yet
+        self.send(dict(meeting="m2", settle=call))
+        state = self.send(submit)
+        self.assertEqual((state["pending"], state["budget"]["open"]), (["b", "c"], []))
+        self.assertRaises(ValueError, self.send, dict(meeting="m2", reserve=call))  # already answered
+        # one settled call funds one submission only (a's spare settle cannot pay for b)
+        b = dict(call, seat="b")
+        self.assertRaises(ValueError, self.send, dict(submit, seat="b", ref="i-b"))
+        self.send(dict(meeting="m2", reserve=b))
+        self.send(dict(meeting="m2", settle=b))
+        self.assertEqual(self.send(dict(submit, seat="b", ref="i-b"))["pending"], ["c"])
+
+    def test_5_audit_rows_cannot_be_replaced(self):
+        with sqlite3.connect(self.db) as conn:
+            rowid = conn.execute("SELECT min(rowid) FROM council_shadow_log").fetchone()[0]
+            for sql in ("INSERT OR REPLACE INTO council_shadow_log(rowid, at, meeting, kind) "
+                        "VALUES (?, 0, 'm', 'changed')",
+                        "REPLACE INTO council_shadow_log(rowid, at, meeting, kind) "
+                        "VALUES (?, 0, 'm', 'changed')"):
+                with self.subTest(sql), self.assertRaises(sqlite3.DatabaseError):
+                    conn.execute(sql, (rowid,))
+        self.assertEqual(audit_log(self.db, "m")[0]["kind"], "create")
+        self.send(dict(self.m, command="close"))                  # normal appends still work
+        self.assertEqual(audit_log(self.db, "m")[-1]["kind"], "close")

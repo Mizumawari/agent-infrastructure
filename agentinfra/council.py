@@ -128,6 +128,11 @@ def _submit(room, event):
         raise ValueError("unknown round or participant")
     if event.get("packet") != room["packet"]:
         raise ValueError("wrong input version")
+    previous = room["rounds"].get(phase, {}).get(seat)
+    if previous is None and phase != room["phase"]:
+        # Checked before any content (e.g. reply_to) so a rejected command never reveals
+        # whether another seat has answered an unpublished round.
+        raise ValueError("conflicting submission or inactive phase")
     entry = {"ref": identifier(event.get("ref"))}
     if "digest" in event:
         entry["digest"] = _digest(event["digest"])
@@ -144,10 +149,9 @@ def _submit(room, event):
             raise ValueError("unknown disposition")
         entry["decision"] = event["decision"]
     _fields(event, {"meeting", "packet", "phase", "seat", *entry}, {"source"})
-    previous = room["rounds"].get(phase, {}).get(seat)
     if previous == entry:
         return []
-    if previous or phase != room["phase"]:
+    if previous:
         raise ValueError("conflicting submission or inactive phase")
     if seat in room["left"]:
         raise ValueError("participant has left")
@@ -155,8 +159,16 @@ def _submit(room, event):
            for item in group.values()):
         raise ValueError("receipt already used")
     b = room["budget"]
-    if b and not any(r == dict(seat=seat, phase=phase) for r in b["settled"]):
-        raise ValueError("unbudgeted submission: reserve and settle the call first")
+    if b:
+        # The submission must match the seat's latest call: no reservation still open, and a
+        # settled call not yet spent by an earlier submission.
+        if any(r["seat"] == seat and r["phase"] == phase for r in b["open"]):
+            raise ValueError("unsettled reservation pending")
+        unspent = [r for r in b["settled"] if r["seat"] == seat and r["phase"] == phase
+                   and "ref" not in r]
+        if not unspent:
+            raise ValueError("unbudgeted submission: reserve and settle the call first")
+        unspent[-1]["ref"] = entry["ref"]
     room["rounds"][phase][seat] = entry
     _advance(room)
     return [(phase, seat, entry["ref"], "submit")]
@@ -183,10 +195,17 @@ def _verdict(room, event):
 
 
 def _leave(room, event):
-    _fields(event, {"meeting", "seat", "leave"}, {"source"})
+    _fields(event, {"meeting", "seat", "leave"}, {"source", "phase"})
     seat = identifier(event["seat"])
     if seat not in room["seats"] or event["leave"] not in LEAVE:
         raise ValueError("unknown participant or departure")
+    if "phase" in event:
+        # A seat's own decline names the round it answers: it must be the current round and
+        # the seat must still owe an answer there (no stale or post-submission declines).
+        if event["leave"] != "declined" or event["phase"] not in ROUNDS:
+            raise ValueError("unknown round")
+        if event["phase"] != room["phase"] or seat in room["rounds"][room["phase"]]:
+            raise ValueError("decline outside the seat's pending round")
     previous = room["left"].get(seat)
     if previous and previous["status"] == event["leave"]:
         return []
@@ -237,7 +256,8 @@ def _reserve(room, event):
     call = _call(room, event["reserve"])
     if room["phase"] in TERMINAL:
         raise ValueError("meeting ended")
-    if call["phase"] != room["phase"] or call["seat"] in room["left"]:
+    if call["phase"] != room["phase"] or call["seat"] in room["left"] or call["seat"] in room[
+            "rounds"].get(call["phase"], {}):
         raise ValueError("reservation outside the active round")
     if any(r["seat"] == call["seat"] and r["phase"] == call["phase"] for r in b["open"]):
         raise ValueError("already reserved")
@@ -346,6 +366,11 @@ def step(db, event, *, clock=time.time):
         for op in ("UPDATE", "DELETE"):
             conn.execute(f"CREATE TRIGGER IF NOT EXISTS {LOG}_no_{op.lower()} BEFORE {op} ON {LOG} "
                          "BEGIN SELECT RAISE(ABORT, 'append-only'); END")
+        # INSERT OR REPLACE on an existing rowid deletes without firing DELETE triggers
+        # (recursive_triggers is off by default), so refuse any insert onto a used rowid.
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS {LOG}_no_replace BEFORE INSERT ON {LOG} "
+                     f"WHEN EXISTS (SELECT 1 FROM {LOG} WHERE rowid = NEW.rowid) "
+                     "BEGIN SELECT RAISE(ABORT, 'append-only'); END")
         row = conn.execute(f"SELECT body FROM {TABLE} WHERE id=?", (meeting,)).fetchone()
         now = int(clock())
         if "seats" in event:

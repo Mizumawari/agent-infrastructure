@@ -36,9 +36,9 @@ c '{"meeting":"m1","verdict":"async_close","reason":"agree-no-counterexample"}'
 | 作成 | `{meeting, packet, seats, seconds, [gate], [required], [budget], [source]}` | 2〜5席、1〜1800秒。`chair` は席名に使えない。同一内容の再作成も拒否（従来どおり） |
 | 提出 | `{meeting, packet, phase, seat, ref, [digest], [source], reply_to｜no_objection｜decision}` | challenge は `reply_to`（initial 提出済みの他席）か `no_objection: true` のどちらか |
 | ゲート判定 | `{meeting, verdict: escalate｜async_close, reason, [source]}` | `phase=gate` のときだけ。1回限り、同一内容の再送は冪等、内容違いは拒否 |
-| 離脱 | `{meeting, seat, leave: absent｜declined, [source]}` | absent は議長確定、declined は席自身（合図経由で来る） |
+| 離脱 | `{meeting, seat, leave: absent｜declined, [phase], [source]}` | absent は議長確定、declined は席自身（合図経由で来る）。`phase` は declined のみ指定可で、現在の段階かつその席が未回答のときだけ受理（古い段階・提出済み席の辞退は拒否） |
 | 終了 | `{meeting, command: abort｜close, [reason], [source]}` | abort→`aborted`、close→`closed`（`ended=chair_close`） |
-| 予約 | `{meeting, reserve: {seat, phase, input_tokens, output_tokens}}` | `seat` は席名か `chair`。現在の段階のみ |
+| 予約 | `{meeting, reserve: {seat, phase, input_tokens, output_tokens}}` | `seat` は席名か `chair`。現在の段階かつ未回答の席のみ |
 | 精算 | `{meeting, settle: {…同形…}}` | 実消費を記録。終端後も可（実行中だった呼出しの記録用） |
 | 照会 | `{meeting}` | 期限判定もここで行う（遅延評価） |
 
@@ -67,10 +67,11 @@ initial ──全員提出──► gate ──verdict=async_close──► asyn
 ### 2. 発信元認証（`council_signal.py`）
 - 依頼: `request_event_id(meeting, phase, seat)` = `council:<meeting>:<phase>:<seat>`（決め打ちなので再送はサーバー側で重複扱い。100字以内）。`request_signal` は `review.requested`、`to=<seat>`、`ref=<packet>`、root（caused_by なし）。`requests_for(view)` は現在の段階の未提出席の分だけ作る。
 - 回答（席→議長）: `job.done`、`to=<議長>` のみ、`caused_by=<自分宛ての依頼>`、`sha256` 必須、`ref` は議長専用の受け口内の不透明な置き場キー、`summary="council/v1 packet=<p> [reply_to=<席>|no_objection|decision=<d>|declined]"`。
-- `verify_reply` の検査: 種類、sender∈seats、`to` が議長だけ（`all`・topic・複数宛先は拒否）、caused_by がこの会議の**その sender 宛て**依頼（議長が発行済みの集合を渡せばそれも照合）、packet 一致、sha256 形式、置き場キーの形（パス・URL不可）、段階ごとの必須項目、未知トークン拒否。
+- `verify_reply` の検査: 種類、sender∈seats、`to` が議長だけ（`all`・topic・複数宛先は拒否）、caused_by がこの会議の**その sender 宛て**依頼かつ議長が発行済みの依頼（`issued` は必須引数。省略・`None` は拒否）、packet 一致、sha256 形式、置き場キーの形（パス・URL不可）、段階ごとの必須項目、未知トークン拒否。
 - 席は合図の `from`（サーバーがトークンから付ける）から取る。本文や summary に書かれた席名は使わない。
 - **council の ref は議長が発行**: `issue_ref(seat, phase, sha256)` = `<seat>-<phase>-<sha256先頭16桁>`。合図の `ref` は置き場キーにしか使わず、状態機械に届く ref は外部から指定できない。これで旧版の「receipt already used」による ref 推測オラクルは合図経路では成立しない（席名が ref に入るので、同じ本文でも席ごとに別 ref）。
-- 取り込み `ingest(db, store, signal, fetch, chair=, meeting=, issued=)`: 検証→`fetch(置き場キー)` で本文取得→sha256 照合→`SealedStore.put`→`council.step`。ack は処理完了後に呼び出し側が行う。
+- 段階の照合: 辞退も回答も依頼の段階を保ったまま `council.step` へ渡し、現在の段階・未回答席と照合する。非活性段階の提出は内容（`reply_to` など）より先に拒否し、エラー文で他席の提出有無が分からないようにする。
+- 取り込み `ingest(db, store, signal, fetch, chair=, meeting=, issued=)`（`issued` 必須）: 検証→`fetch(置き場キー)` で本文取得→sha256 照合→`SealedStore.put`→`council.step`。ack は処理完了後に呼び出し側が行う。
 
 ### 3. 離脱
 - `left[seat] = {status, phase}`。status は `absent`（議長確定）・`declined`（席自身）・`interrupted`（期限切れ時に未回答だった席を議長が自動記録）。
@@ -82,7 +83,7 @@ initial ──全員提出──► gate ──verdict=async_close──► asyn
 - 作成時 `budget={max_calls, max_input_tokens, max_output_tokens}`（3つとも必須、正の整数）。
 - 呼出し前に `reserve`（見積り）。**未精算の予約も上限に算入**し、予約込みで1軸でも超えるなら拒否。同じ（席・段階）の未精算予約が既にあれば拒否（精算後の再試行は新しい予約＝もう1呼出し）。
 - 呼出し後に `settle`（実消費）。対応する予約がない・他席・他段階の精算は拒否。実消費で上限を超えたら `halted_budget`（`budget.over=true`）。
-- 予算つき会議では、（席・段階）の精算済み予約がない提出を拒否（予算を通らない回答を作らせない）。
+- 予算つき会議では、提出に「その（席・段階）の未使用の精算済み呼出し」を1件消費させ、同じ（席・段階）に未精算の予約が残っていれば拒否（再予約→精算前の提出や、過去の精算の使い回しを防ぐ）。回答済みの席への予約も拒否。
 - 枠不足時は延期・縮小。有料APIへの自動フォールバックはこのモジュールには存在しない（呼出し自体をしない）。
 
 ## 2段階化と後方互換（ゲート既定の判断）
@@ -94,12 +95,12 @@ initial ──全員提出──► gate ──verdict=async_close──► asyn
 
 ## 監査・多重起動
 
-- `council_shadow_log(at, meeting, phase, seat, ref, kind, source_event_id)`。状態が変わったコマンドごとに行を追記（冪等な再送は記録しない）。UPDATE/DELETE はトリガで拒否。`audit_log(db, meeting)` で議長が読む。
+- `council_shadow_log(at, meeting, phase, seat, ref, kind, source_event_id)`。状態が変わったコマンドごとに行を追記（冪等な再送は記録しない）。UPDATE/DELETE はトリガで拒否。`INSERT OR REPLACE`／`REPLACE` は DELETE トリガを発火させないため、既存 rowid への INSERT もトリガで拒否。`audit_log(db, meeting)` で議長が読む。
 - `chair_lock(db)`: `<db>.lock`（0600）に非ブロッキング flock。常駐の議長ループを将来作る場合はこれで多重起動を止める。単発 CLI は SQLite の BEGIN IMMEDIATE で直列化されるのでロック不要。
 
 ## 残る制限
 
-- 置き場（席が本文を書く議長専用の受け口）の実体は未実装。`fetch` は呼び出し側が渡す。DB と `SealedStore` を直接読める人に対しては秘匿性なし。
+- 置き場（席が本文を書く議長専用の受け口）の実体は未実装。`fetch` は呼び出し側が渡す。DB と `SealedStore` を直接読める人に対しては秘匿性なし。席が議長と同じ OS ユーザーで保存領域を共有する場合、0700/0600 だけでは秘匿を保証できない（実席校正の前に議長専用受け口と席間のアクセス分離を確認する）。
 - 外部席（`ext:<client>`）は `:` を含むため席名に使えない。Gemini 等は初回試験の対象外か議長の手入力。
 - 期限は会議全体で1つ（段階別期限なし）、判定は遅延評価で、照会しないと発火しない。秒は整数切り捨て。
 - 精算の再送は冪等でない（2回目は「予約なし」で拒否）。異常終了後は view の `budget.open` を見てから再試行する。
