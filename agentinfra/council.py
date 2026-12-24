@@ -69,13 +69,42 @@ def _name(value):
     return value
 
 
-def ref_name(name):
-    """Name part of a generated ref. Names within NAME_MAX are used as is; longer names (only in
-    rows written before the limit) become a stable 53-char prefix tagged with the name's sha256,
-    so every generated ref stays a valid identifier and distinct names stay distinct."""
+def _short_names(names):
+    """Collision-free short name for every name longer than NAME_MAX in `names` (one meeting's
+    seats or aliases, fixed at creation, so the result is stable). A short name is the 36-char
+    prefix tagged with 16 hex of the name's sha256 (re-salted with a counter while it equals
+    another name of the set or an earlier short name), so it never collides inside the meeting."""
+    taken = set(names)
+    out = {}
+    for name in sorted(n for n in taken if len(n) > NAME_MAX):
+        k = 0
+        while True:
+            salt = name if k == 0 else f"{name}\0{k}"
+            short = f"{name[:NAME_MAX - 17]}.{hashlib.sha256(salt.encode()).hexdigest()[:16]}"
+            if short not in taken:
+                break
+            k += 1
+        taken.add(short)
+        out[name] = short
+    return out
+
+
+def ref_name(name, names=()):
+    """Name part of a generated ref whose full form would exceed 80 chars (only rows written before
+    the 53-char limit). Unique among `names` (the meeting's seats or aliases) and their short names."""
     if len(name) <= NAME_MAX:
         return name
-    return f"{name[:NAME_MAX - 17]}.{hashlib.sha256(name.encode()).hexdigest()[:16]}"
+    return _short_names({name, *names})[name]
+
+
+def generated_ref(name, rnd, tail, names=()):
+    """`<name>-<round>-<tail>`. Kept verbatim whenever it fits in 80 chars (refs issued before the
+    limit stay the same, so idempotent resends of old rows match); otherwise the name part is the
+    meeting-unique `ref_name`, so distinct names in one meeting always give distinct refs."""
+    ref = f"{name}-{rnd}-{tail}"
+    if ID.fullmatch(ref):
+        return ref
+    return identifier(f"{ref_name(name, names)}-{rnd}-{tail}")
 
 
 def _upgrade(room):
@@ -106,17 +135,18 @@ def active(room):
     return [s for s in room["seats"] if s not in room["left"]]
 
 
-def _masked_ref(key, alias, rnd, ref):
+def _masked_ref(key, alias, rnd, ref, aliases=()):
     """Meeting-local opaque participant ref: keyed HMAC of the chair ref, not derivable from the body."""
     tag = hmac.new(bytes.fromhex(key), f"{rnd}\0{ref}".encode(), hashlib.sha256).hexdigest()[:16]
-    return identifier(f"{ref_name(alias)}-{rnd}-{tag}")
+    return generated_ref(alias, rnd, tag, aliases)
 
 
 def _masked_refs(room):
     """Chair-ref -> participant-ref for published rounds of an anonymized meeting (key stays in the DB)."""
     if not room["aliases"]:
         return {}
-    return {entry["ref"]: _masked_ref(room["mask_key"], room["aliases"][seat], rnd, entry["ref"])
+    names = list(room["aliases"].values())
+    return {entry["ref"]: _masked_ref(room["mask_key"], room["aliases"][seat], rnd, entry["ref"], names)
             for rnd in room["done"] for seat, entry in room["rounds"][rnd].items()}
 
 

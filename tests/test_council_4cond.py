@@ -1105,3 +1105,80 @@ class CodexPR26Reverify(SealedBase):
         self.assertFalse(state["legacy_refs"])
         self.assertRaisesRegex(ValueError, "unknown participant ref", resolve_participant_ref,
                                state, f"peer-y-initial-{sha(b'nb')[:16]}")
+
+
+class CodexPR26Reverify2(SealedBase):
+    """Regressions for the 2nd Codex re-verification of PR #26 (old DBs with long real seat names)."""
+    from agentinfra.council import ID, ROUNDS
+
+    def legacy_meeting(self, meeting, seats):
+        """A row as created by 1ba64e5, which accepted seat names up to 80 chars."""
+        self.send(dict(meeting=meeting, packet="pk1", seats=["a", "b"], seconds=600))
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            room = json.loads(conn.execute("SELECT body FROM council_shadow_v1 WHERE id=?",
+                                           (meeting,)).fetchone()[0])
+            room["seats"] = list(seats)
+            conn.execute("UPDATE council_shadow_v1 SET body=? WHERE id=?",
+                         (json.dumps(room), meeting))
+
+    go = CodexPR26Reverify.go
+
+    def test_1_old_long_seat_keeps_its_old_ref_and_resends_idempotently(self):
+        long_seat = "x" * 54
+        self.legacy_meeting("ol", [long_seat, "b"])
+        old_ref = f"{long_seat}-initial-{sha(b'ia')[:16]}"     # 79 chars, as issued by 1ba64e5
+        self.assertEqual(len(old_ref), 79)
+        # registered by the old version: ref + body as 1ba64e5 sealed it
+        self.store._put("ol", old_ref, b"ia")
+        self.send(dict(meeting="ol", packet="pk1", phase="initial", seat=long_seat, ref=old_ref,
+                       digest=sha(b"ia"), source="r-old"))
+        go = self.go("ol", [long_seat, "b"])
+        state = go(long_seat, b"ia", "initial")                 # same answer resent on HEAD
+        self.assertEqual(state["phase"], "initial")
+        self.assertEqual(state["published"], {})
+        self.assertEqual(self.store.get("ol", old_ref, sha(b"ia")), b"ia")
+        self.send(dict(meeting="ol", command="abort"))
+        state = go(long_seat, b"ia", "initial")                 # and again after abort
+        self.assertEqual(state["phase"], "aborted")
+        self.assertEqual(state["partial"]["initial"][long_seat]["ref"], old_ref)
+        # rounds whose old-form ref would exceed 80 chars get a valid shortened ref
+        challenge = cs.issue_ref(long_seat, "challenge", sha(b"c"), [long_seat, "b"])
+        self.assertTrue(self.ID.fullmatch(challenge))
+        self.assertFalse(challenge.startswith(long_seat))
+
+    def test_2_short_name_never_collides_with_another_seat(self):
+        from agentinfra import council
+        long_seat = "x" * 54
+        short_seat = "x" * 36 + ".45f316e10b2c99ab"
+        self.assertEqual(council.ref_name(long_seat), short_seat)   # the counterexample
+        seats = [long_seat, short_seat]
+        self.legacy_meeting("oc", seats)
+        go = self.go("oc", seats)
+        go(long_seat, b"same", "initial")
+        state = go(short_seat, b"same", "initial")
+        self.assertEqual(state["phase"], "challenge")               # both registered
+        for s in seats:
+            self.assertEqual(self.store.get("oc", state["published"]["initial"][s]["ref"],
+                                            sha(b"same")), b"same")
+        go(long_seat, b"same", "challenge", " reply_to=" + short_seat)
+        state = go(short_seat, b"same", "challenge", " reply_to=" + long_seat)
+        self.assertEqual(state["phase"], "final")
+        refs = [state["published"]["challenge"][s]["ref"] for s in seats]
+        self.assertNotEqual(refs[0], refs[1])
+        self.assertTrue(all(self.ID.fullmatch(r) for r in refs))
+        self.assertNotEqual(council.ref_name(long_seat, seats), short_seat)
+        for phase in self.ROUNDS:
+            self.assertNotEqual(cs.issue_ref(long_seat, phase, sha(b"same"), seats),
+                                cs.issue_ref(short_seat, phase, sha(b"same"), seats))
+        # stable: same short names on every call, independent of seat order
+        self.assertEqual(council.ref_name(long_seat, seats),
+                         council.ref_name(long_seat, list(reversed(seats))))
+
+    def test_3_short_names_are_unique_among_many_long_names(self):
+        from agentinfra import council
+        names = ["s" * 60 + str(i) for i in range(5)]
+        names.append(council.ref_name(names[0]))                     # pre-image of a short name
+        shorts = council._short_names(names)
+        self.assertEqual(len(set(shorts.values())), len(shorts))
+        self.assertFalse(set(shorts.values()) & set(names))
+        self.assertTrue(all(len(v) == council.NAME_MAX for v in shorts.values()))

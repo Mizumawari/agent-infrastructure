@@ -57,9 +57,11 @@ def requests_for(state, deadline=None):
             for s in state["pending"]]
 
 
-def issue_ref(seat, phase, digest):
-    """Chair-issued answer id: <seat>-<phase>-<first 16 hex of sha256> (seat via council.ref_name)."""
-    return identifier(f"{council.ref_name(identifier(seat))}-{phase}-{council._digest(digest)[:16]}")
+def issue_ref(seat, phase, digest, seats=()):
+    """Chair-issued answer id: <seat>-<phase>-<first 16 hex of sha256>. Kept verbatim when it fits
+    (old rows keep their refs); otherwise the seat part is unique among the meeting's `seats`
+    (council.generated_ref)."""
+    return council.generated_ref(identifier(seat), phase, council._digest(digest)[:16], seats)
 
 
 def parse_summary(summary):
@@ -130,7 +132,8 @@ def to_council_event(reply, *, meeting, packet, state=None):
         return dict(meeting=meeting, seat=reply["seat"], leave="declined", phase=reply["phase"],
                     source=reply["source"])
     event = dict(meeting=meeting, packet=packet, phase=reply["phase"], seat=reply["seat"],
-                 ref=issue_ref(reply["seat"], reply["phase"], reply["sha256"]),
+                 ref=issue_ref(reply["seat"], reply["phase"], reply["sha256"],
+                               state["seats"] if state else ()),
                  digest=reply["sha256"], source=reply["source"])
     for key in ("reply_to", "no_objection", "decision", "evidence_ref"):
         if key in reply:
