@@ -36,7 +36,7 @@ c '{"meeting":"m1","verdict":"async_close","reason":"agree-no-counterexample"}'
 | 作成 | `{meeting, packet, seats, seconds, [gate], [required], [budget], [source]}` | 2〜5席、1〜1800秒。`chair` は席名に使えない。同一内容の再作成も拒否（従来どおり） |
 | 提出 | `{meeting, packet, phase, seat, ref, [digest], [source], reply_to｜no_objection｜decision}` | challenge は `reply_to`（initial 提出済みの他席）か `no_objection: true` のどちらか |
 | ゲート判定 | `{meeting, verdict: escalate｜async_close, reason, [source]}` | `phase=gate` のときだけ。1回限り、同一内容の再送は冪等、内容違いは拒否 |
-| 離脱 | `{meeting, seat, leave: absent｜declined, [phase], [source]}` | absent は議長確定、declined は席自身（合図経由で来る）。`phase` は declined のみ指定可で、現在の段階かつその席が未回答のときだけ受理（古い段階・提出済み席の辞退は拒否） |
+| 離脱 | `{meeting, seat, leave: absent｜declined, [phase], [source]}` | absent は議長確定、declined は席自身（合図経由で来る）。`phase` は declined では必須・absent では指定不可。declined は直接 API でも合図経由でも、現在の段階かつその席が未回答のときだけ受理（phase 省略・古い段階・gate 中・提出済み席の辞退は拒否）。提出済み席の離脱は議長確定の absent で扱う |
 | 終了 | `{meeting, command: abort｜close, [reason], [source]}` | abort→`aborted`、close→`closed`（`ended=chair_close`） |
 | 予約 | `{meeting, reserve: {seat, phase, input_tokens, output_tokens}}` | `seat` は席名か `chair`。現在の段階かつ未回答の席のみ |
 | 精算 | `{meeting, settle: {…同形…}}` | 実消費を記録。終端後も可（実行中だった呼出しの記録用） |
@@ -95,7 +95,7 @@ initial ──全員提出──► gate ──verdict=async_close──► asyn
 
 ## 監査・多重起動
 
-- `council_shadow_log(at, meeting, phase, seat, ref, kind, source_event_id)`。状態が変わったコマンドごとに行を追記（冪等な再送は記録しない）。UPDATE/DELETE はトリガで拒否。`INSERT OR REPLACE`／`REPLACE` は DELETE トリガを発火させないため、既存 rowid への INSERT もトリガで拒否。`audit_log(db, meeting)` で議長が読む。
+- `council_shadow_log(at, meeting, phase, seat, ref, kind, source_event_id)`。状態が変わったコマンドごとに行を追記（冪等な再送は記録しない）。UPDATE/DELETE はトリガで拒否。`INSERT OR REPLACE`／`REPLACE` は DELETE トリガを発火させないため、既存 rowid（正の値）への INSERT もトリガで拒否。BEFORE INSERT では自動採番の rowid が -1 と見えるため、rowid ≤ 0 の行は挿入後トリガで拒否する（明示 `rowid=-1` 等を置いて後続の通常追記を止めることはできない。旧トリガ `council_shadow_log_no_replace` は起動時に `_no_replace_v2`／`_no_nonpositive` へ置換）。`audit_log(db, meeting)` で議長が読む。
 - `chair_lock(db)`: `<db>.lock`（0600）に非ブロッキング flock。常駐の議長ループを将来作る場合はこれで多重起動を止める。単発 CLI は SQLite の BEGIN IMMEDIATE で直列化されるのでロック不要。
 
 ## 残る制限

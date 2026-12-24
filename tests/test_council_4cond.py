@@ -181,7 +181,7 @@ class Departure(Base):
         self.create(required=["a"])
         self.submit("a")
         self.submit("b")
-        state = self.send(dict(self.m, seat="c", leave="declined"))
+        state = self.send(dict(self.m, seat="c", leave="declined", phase="initial"))
         self.assertEqual(state["phase"], "challenge")
         self.assertEqual(state["pending"], ["a", "b"])
         self.assertRaises(ValueError, self.submit, "a", "challenge", reply_to="c")  # no initial from c
@@ -207,7 +207,7 @@ class Departure(Base):
 
     def test_quorum_lost(self):
         self.create()
-        self.send(dict(self.m, seat="a", leave="declined"))
+        self.send(dict(self.m, seat="a", leave="declined", phase="initial"))
         state = self.send(dict(self.m, seat="b", leave="absent"))
         self.assertEqual((state["phase"], state["ended"]), ("async_fallback", "quorum_lost"))
 
@@ -226,7 +226,7 @@ class Departure(Base):
     def test_expired_partial_and_interrupted(self):
         self.create()
         self.submit("a")
-        self.send(dict(self.m, seat="c", leave="declined"))
+        self.send(dict(self.m, seat="c", leave="declined", phase="initial"))
         self.assertIsNone(self.send(self.m)["partial"])
         self.now = 700
         state = self.send(self.m)
@@ -505,3 +505,54 @@ class CodexCounterexamples(SealedBase):
         self.assertEqual(audit_log(self.db, "m")[0]["kind"], "create")
         self.send(dict(self.m, command="close"))                  # normal appends still work
         self.assertEqual(audit_log(self.db, "m")[-1]["kind"], "close")
+
+    def test_6_direct_decline_must_name_the_pending_round(self):
+        # Codex re-verification 1: required seat answers initial, then declines with no phase.
+        self.send(dict(meeting="m4", packet="pk1", seats=self.seats, seconds=600, required=["a"]))
+        self.send(dict(meeting="m4", packet="pk1", phase="initial", seat="a", ref="i-a"))
+        for event in (dict(meeting="m4", seat="a", leave="declined"),            # phase omitted
+                      dict(meeting="m4", seat="a", leave="declined", phase="initial"),
+                      dict(meeting="m4", seat="a", leave="declined", phase="gate")):
+            with self.subTest(event):
+                self.assertRaises(ValueError, self.send, event)
+        state = self.send(dict(meeting="m4"))
+        self.assertEqual((state["phase"], state["left"]), ("initial", {}))
+        # a pending seat may decline its current round; the repeat is idempotent
+        decline = dict(meeting="m4", seat="b", leave="declined", phase="initial")
+        self.send(decline)
+        self.assertEqual(self.send(decline)["left"]["b"], dict(status="declined", phase="initial"))
+        self.assertRaises(ValueError, self.send, dict(decline, phase="challenge"))
+        # absent stays chair-confirmed without a round, even for a seat that already answered
+        state = self.send(dict(meeting="m4", seat="a", leave="absent"))
+        self.assertEqual((state["phase"], state["ended"]), ("async_fallback", "required_left"))
+        self.send(dict(meeting="m4", seat="a", leave="absent"))                   # idempotent
+
+    def test_7_planted_nonpositive_rowid_does_not_block_appends(self):
+        # Codex re-verification 2: an explicit rowid=-1 row made every later append abort.
+        with sqlite3.connect(self.db) as conn:
+            for rowid in (-1, 0):
+                with self.subTest(rowid), self.assertRaises(sqlite3.DatabaseError):
+                    conn.execute("INSERT INTO council_shadow_log(rowid, at, meeting, kind) "
+                                 "VALUES (?, 0, 'm', 'planted')", (rowid,))
+            self.assertEqual(conn.execute("SELECT count(*) FROM council_shadow_log "
+                                          "WHERE rowid <= 0").fetchone()[0], 0)
+        self.ingest(self.reply("b", b"B"))                        # normal submit still appends
+        self.assertEqual(audit_log(self.db, "m")[-1]["kind"], "submit")
+
+    def test_8_legacy_trigger_and_planted_row_are_migrated(self):
+        # A DB created by the previous version: old trigger body and a row already at -1.
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("DROP TRIGGER council_shadow_log_no_replace_v2")
+            conn.execute("DROP TRIGGER council_shadow_log_no_nonpositive")
+            conn.execute("CREATE TRIGGER council_shadow_log_no_replace BEFORE INSERT ON "
+                         "council_shadow_log WHEN EXISTS (SELECT 1 FROM council_shadow_log "
+                         "WHERE rowid = NEW.rowid) BEGIN SELECT RAISE(ABORT, 'append-only'); END")
+            conn.execute("INSERT INTO council_shadow_log(rowid, at, meeting, kind) "
+                         "VALUES (-1, 0, 'm', 'planted')")
+        self.ingest(self.reply("b", b"B"))
+        self.assertEqual(audit_log(self.db, "m")[-1]["kind"], "submit")
+        with sqlite3.connect(self.db) as conn:                    # REPLACE refusal kept
+            for rowid in (-1, conn.execute("SELECT max(rowid) FROM council_shadow_log").fetchone()[0]):
+                with self.subTest(rowid), self.assertRaises(sqlite3.DatabaseError):
+                    conn.execute("REPLACE INTO council_shadow_log(rowid, at, meeting, kind) "
+                                 "VALUES (?, 0, 'm', 'changed')", (rowid,))

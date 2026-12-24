@@ -199,21 +199,25 @@ def _leave(room, event):
     seat = identifier(event["seat"])
     if seat not in room["seats"] or event["leave"] not in LEAVE:
         raise ValueError("unknown participant or departure")
-    if "phase" in event:
-        # A seat's own decline names the round it answers: it must be the current round and
-        # the seat must still owe an answer there (no stale or post-submission declines).
-        if event["leave"] != "declined" or event["phase"] not in ROUNDS:
-            raise ValueError("unknown round")
-        if event["phase"] != room["phase"] or seat in room["rounds"][room["phase"]]:
-            raise ValueError("decline outside the seat's pending round")
+    leave = event["leave"]
+    if leave == "declined":
+        # A seat's own decline must name the round it answers (direct API and signal alike).
+        if event.get("phase") not in ROUNDS:
+            raise ValueError("decline must name its round")
+    elif "phase" in event:
+        raise ValueError("absent is chair-confirmed and takes no round")
     previous = room["left"].get(seat)
-    if previous and previous["status"] == event["leave"]:
-        return []
     if previous:
+        if previous["status"] == leave and (leave == "absent" or previous["phase"] == event["phase"]):
+            return []
         raise ValueError("departure already recorded")
     if room["phase"] in TERMINAL:
         raise ValueError("meeting ended")
-    room["left"][seat] = dict(status=event["leave"], phase=room["phase"])
+    if leave == "declined" and (event["phase"] != room["phase"]
+                                or seat in room["rounds"][room["phase"]]):
+        # Only the current round, and only while the seat still owes an answer there.
+        raise ValueError("decline outside the seat's pending round")
+    room["left"][seat] = dict(status=leave, phase=room["phase"])
     if seat in room["required"]:
         _end(room, "async_fallback", "required_left")
     elif len(active(room)) < 2:
@@ -368,9 +372,15 @@ def step(db, event, *, clock=time.time):
                          "BEGIN SELECT RAISE(ABORT, 'append-only'); END")
         # INSERT OR REPLACE on an existing rowid deletes without firing DELETE triggers
         # (recursive_triggers is off by default), so refuse any insert onto a used rowid.
-        conn.execute(f"CREATE TRIGGER IF NOT EXISTS {LOG}_no_replace BEFORE INSERT ON {LOG} "
-                     f"WHEN EXISTS (SELECT 1 FROM {LOG} WHERE rowid = NEW.rowid) "
+        # In BEFORE INSERT an auto-assigned rowid reads as -1, so the check only covers
+        # positive rowids; rows at rowid <= 0 are refused after insert (which also undoes a
+        # REPLACE onto one), so a planted row at -1 cannot block later normal appends.
+        conn.execute(f"DROP TRIGGER IF EXISTS {LOG}_no_replace")   # v1 body matched rowid -1
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS {LOG}_no_replace_v2 BEFORE INSERT ON {LOG} "
+                     f"WHEN NEW.rowid > 0 AND EXISTS (SELECT 1 FROM {LOG} WHERE rowid = NEW.rowid) "
                      "BEGIN SELECT RAISE(ABORT, 'append-only'); END")
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS {LOG}_no_nonpositive AFTER INSERT ON {LOG} "
+                     "WHEN NEW.rowid <= 0 BEGIN SELECT RAISE(ABORT, 'append-only'); END")
         row = conn.execute(f"SELECT body FROM {TABLE} WHERE id=?", (meeting,)).fetchone()
         now = int(clock())
         if "seats" in event:
