@@ -556,3 +556,203 @@ class CodexCounterexamples(SealedBase):
                 with self.subTest(rowid), self.assertRaises(sqlite3.DatabaseError):
                     conn.execute("REPLACE INTO council_shadow_log(rowid, at, meeting, kind) "
                                  "VALUES (?, 0, 'm', 'changed')", (rowid,))
+
+
+class GeminiHardeningAndEvidence(SealedBase):
+    """Regressions for Gemini 2026-12-24 audit: orphan sealing, dissent loss, release, anonymize, evidence_ref."""
+
+    def test_1_rejected_ingest_leaves_no_orphan_sealed_file(self):
+        fetched = []
+
+        def tracked_fetch(locator):
+            fetched.append(locator)
+            return self.drop[locator]
+
+        # (a) unbudgeted submission rejected before fetch / store.put
+        self.send(dict(meeting="mb", packet="pk1", seats=self.seats, seconds=600, gate=True,
+                       budget=dict(max_calls=4, max_input_tokens=4000, max_output_tokens=400)))
+        issued_b = {cs.request_event_id("mb", "initial", s) for s in self.seats}
+        sig = self.reply("a", b"unbudgeted", caused_by=cs.request_event_id("mb", "initial", "a"))
+        with self.assertRaises(ValueError):
+            cs.ingest(self.db, self.store, sig, tracked_fetch, chair=CHAIR,
+                      meeting="mb", issued=issued_b, clock=lambda: self.now)
+        self.assertEqual(fetched, [])
+        self.assertFalse(os.path.exists(self.dir + "/sealed/mb"))
+
+        # (b) expired meeting rejected before fetch / store.put
+        self.now = 700
+        sig_exp = self.reply("a", b"late-answer")
+        with self.assertRaises(ValueError):
+            cs.ingest(self.db, self.store, sig_exp, tracked_fetch, chair=CHAIR,
+                      meeting="m", issued=self.issued, clock=lambda: self.now)
+        self.assertEqual(fetched, [])
+        self.assertFalse(os.path.exists(self.dir + "/sealed/m"))
+
+        # (c) conflicting digest on an existing submission rejected before sealing the second body
+        self.now = 100
+        self.send(dict(meeting="mc", packet="pk1", seats=self.seats, seconds=600, gate=True))
+        issued_c = {cs.request_event_id("mc", "initial", s) for s in self.seats}
+        first = self.reply("a", b"first", caused_by=cs.request_event_id("mc", "initial", "a"))
+        cs.ingest(self.db, self.store, first, tracked_fetch, chair=CHAIR,
+                  meeting="mc", issued=issued_c, clock=lambda: self.now)
+        before_files = sorted(os.listdir(self.dir + "/sealed/mc"))
+        conflict = self.reply("a", b"second", event_id="r-a-2",
+                              caused_by=cs.request_event_id("mc", "initial", "a"))
+        with self.assertRaises(ValueError):
+            cs.ingest(self.db, self.store, conflict, tracked_fetch, chair=CHAIR,
+                      meeting="mc", issued=issued_c, clock=lambda: self.now)
+        self.assertEqual(sorted(os.listdir(self.dir + "/sealed/mc")), before_files)
+        self.assertEqual(len(fetched), 1)  # conflict never fetched
+
+    def test_2_challenge_departure_blocks_silent_no_objection_closure(self):
+        # All 3 seats submit initial (c may hold minority dissent). Gate escalates.
+        # a & b submit no_objection, c departs in challenge -> must NOT silently close as no_objection.
+        for s in self.seats:
+            self.submit(s)
+        self.send(dict(self.m, verdict="escalate", reason="minority-dissent"))
+        self.submit("a", "challenge", no_objection=True)
+        self.submit("b", "challenge", no_objection=True)
+        state = self.send(dict(self.m, seat="c", leave="declined", phase="challenge"))
+        self.assertEqual(state["phase"], "final")
+        self.assertIsNone(state["ended"])
+        self.submit("a", "final", decision="keep")
+        state = self.submit("b", "final", decision="defer")
+        self.assertEqual((state["phase"], state["ended"]), ("closed", "complete"))
+
+        # Contrast: seat leaving BEFORE initial (never put a position on the table) still allows early close.
+        self.send(dict(meeting="m2", packet="pk1", seats=self.seats, seconds=600, gate=True))
+        self.send(dict(meeting="m2", seat="c", leave="declined", phase="initial"))
+        self.send(dict(meeting="m2", packet="pk1", phase="initial", seat="a", ref="i-a"))
+        self.send(dict(meeting="m2", packet="pk1", phase="initial", seat="b", ref="i-b"))
+        self.send(dict(meeting="m2", verdict="escalate", reason="split"))
+        self.send(dict(meeting="m2", packet="pk1", phase="challenge", seat="a", ref="c-a", no_objection=True))
+        state = self.send(dict(meeting="m2", packet="pk1", phase="challenge", seat="b", ref="c-b", no_objection=True))
+        self.assertEqual((state["phase"], state["ended"]), ("closed", "no_objection"))
+
+    def test_3_gate_unsettled_reservation_and_release(self):
+        self.send(dict(meeting="mg", packet="pk1", seats=self.seats, seconds=600, gate=True,
+                       budget=dict(max_calls=4, max_input_tokens=4000, max_output_tokens=400)))
+        for s in self.seats:
+            call = dict(seat=s, phase="initial", input_tokens=100, output_tokens=20)
+            self.send(dict(meeting="mg", reserve=call))
+            self.send(dict(meeting="mg", settle=call))
+            self.send(dict(meeting="mg", packet="pk1", phase="initial", seat=s, ref=f"i-{s}"))
+        # Chair reserves a gate call; verdict must wait until settled or released.
+        self.send(dict(meeting="mg", reserve=dict(seat="chair", phase="gate", input_tokens=50, output_tokens=10)))
+        self.assertRaises(ValueError, self.send, dict(meeting="mg", verdict="async_close", reason="agree"))
+        # Release frees budget without burning max_calls and records audit row.
+        state = self.send(dict(meeting="mg", release=dict(seat="chair", phase="gate")))
+        self.assertEqual(state["budget"]["open"], [])
+        self.assertEqual(state["budget"]["used"]["calls"], 3)
+        self.assertEqual(audit_log(self.db, "mg")[-1]["kind"], "release")
+        # Double release refused; verdict now succeeds.
+        self.assertRaises(ValueError, self.send, dict(meeting="mg", release=dict(seat="chair", phase="gate")))
+        state = self.send(dict(meeting="mg", verdict="async_close", reason="agree"))
+        self.assertEqual(state["phase"], "async_closed")
+
+        # Released reservation cannot fund a submission; release also allowed after terminal abort.
+        self.send(dict(meeting="mr", packet="pk1", seats=self.seats, seconds=600,
+                       budget=dict(max_calls=2, max_input_tokens=1000, max_output_tokens=100)))
+        self.send(dict(meeting="mr", reserve=dict(seat="a", phase="initial", input_tokens=100, output_tokens=10)))
+        self.send(dict(meeting="mr", release=dict(seat="a", phase="initial")))
+        self.assertRaises(ValueError, self.send,
+                          dict(meeting="mr", packet="pk1", phase="initial", seat="a", ref="i-a"))
+        self.send(dict(meeting="mr", reserve=dict(seat="b", phase="initial", input_tokens=100, output_tokens=10)))
+        self.send(dict(meeting="mr", command="abort", reason="stop"))
+        state = self.send(dict(meeting="mr", release=dict(seat="b", phase="initial")))
+        self.assertEqual(state["budget"]["open"], [])
+        self.assertEqual(state["budget"]["used"]["calls"], 0)
+
+    def test_4_anonymized_participant_view_and_signal_roundtrip(self):
+        from agentinfra.council import participant_view, resolve_alias
+
+        aliases = {"a": "peer-x", "b": "peer-y", "c": "peer-z"}
+        self.send(dict(meeting="ma", packet="pk1", seats=self.seats, seconds=600,
+                       gate=True, aliases=aliases, require_evidence=True))
+        issued = {cs.request_event_id("ma", p, s) for p in ("initial", "challenge", "final") for s in self.seats}
+        ingest = lambda sig: cs.ingest(self.db, self.store, sig, self.drop.__getitem__,
+                                       chair=CHAIR, meeting="ma", issued=issued, clock=lambda: self.now)
+
+        for s in self.seats:
+            state = ingest(self.reply(s, f"init-{s}".encode(),
+                                      caused_by=cs.request_event_id("ma", "initial", s)))
+        # Open meeting participant_view must mask real seat names and real-seat-prefixed refs
+        pv = participant_view(state)
+        self.assertNotIn("aliases", pv)
+        self.assertEqual(set(pv["published"]["initial"]), {"peer-x", "peer-y", "peer-z"})
+        for real in self.seats:
+            self.assertNotIn(f'"{real}"', json.dumps(pv))
+            self.assertNotIn(f"{real}-initial-", json.dumps(pv))
+        self.assertEqual(resolve_alias(state, "peer-y"), "b")
+
+        self.send(dict(meeting="ma", verdict="escalate", reason="split"))
+        # Challenge replies cite blind aliases; chair adapter resolves to canonical seats
+        ingest(self.reply("a", b"ch-a", "challenge", " reply_to=peer-y",
+                          caused_by=cs.request_event_id("ma", "challenge", "a")))
+        ingest(self.reply("b", b"ch-b", "challenge", " reply_to=peer-z",
+                          caused_by=cs.request_event_id("ma", "challenge", "b")))
+        state = ingest(self.reply("c", b"ch-c", "challenge", " no_objection",
+                                  caused_by=cs.request_event_id("ma", "challenge", "c")))
+        pv_ch = participant_view(state)
+        self.assertEqual(pv_ch["published"]["challenge"]["peer-x"]["reply_to"], "peer-y")
+        ch_a_masked_ref = pv_ch["published"]["challenge"]["peer-x"]["ref"]
+        self.assertTrue(ch_a_masked_ref.startswith("peer-x-challenge-"))
+
+        # Final reply with revise cites the masked challenge ref -> resolved to canonical ref
+        fin_b = self.reply("b", b"fin-b", "final", f" decision=revise evidence_ref={ch_a_masked_ref}",
+                           caused_by=cs.request_event_id("ma", "final", "b"))
+        ingest(fin_b)
+        ingest(self.reply("a", b"fin-a", "final", " decision=keep",
+                          caused_by=cs.request_event_id("ma", "final", "a")))
+        state = ingest(self.reply("c", b"fin-c", "final", " decision=defer",
+                                  caused_by=cs.request_event_id("ma", "final", "c")))
+        self.assertEqual((state["phase"], state["ended"]), ("closed", "complete"))
+        self.assertEqual(state["published"]["final"]["b"]["evidence_ref"],
+                         state["published"]["challenge"]["a"]["ref"])
+        # Terminal participant_view unmasks seat names and includes aliases for post-mortem audit
+        pv_end = participant_view(state)
+        self.assertEqual(pv_end["aliases"], aliases)
+        self.assertIn("a", pv_end["published"]["final"])
+        # Idempotent retry of anonymized final reply still works after close
+        self.assertEqual(ingest(fin_b)["phase"], "closed")
+
+        # Auto-generated anonymize avoids colliding with seat-1/seat-2 names
+        s_auto = self.send(dict(meeting="ma2", packet="pk1", seats=["seat-1", "seat-2"],
+                                seconds=600, anonymize=True))
+        self.assertEqual(len(set(s_auto["aliases"].values())), 2)
+        self.assertFalse(set(s_auto["aliases"].values()) & {"seat-1", "seat-2", "chair"})
+        # Invalid aliases rejected (overlap with seat name or chair)
+        for bad in ({"a": "a", "b": "x"}, {"a": "chair", "b": "x"}, {"a": "x", "b": "x"}):
+            self.assertRaises(ValueError, self.send,
+                              dict(meeting="ma3", packet="pk1", seats=["a", "b"], seconds=600, aliases=bad))
+
+    def test_5_final_evidence_ref_validation_and_require_evidence(self):
+        self.send(dict(meeting="me", packet="pk1", seats=self.seats, seconds=600, require_evidence=True))
+        for s in self.seats:
+            self.send(dict(meeting="me", packet="pk1", phase="initial", seat=s, ref=f"i-{s}"))
+        self.send(dict(meeting="me", packet="pk1", phase="challenge", seat="a", ref="c-a", reply_to="b"))
+        self.send(dict(meeting="me", packet="pk1", phase="challenge", seat="b", ref="c-b", reply_to="a"))
+        self.send(dict(meeting="me", packet="pk1", phase="challenge", seat="c", ref="c-c", no_objection=True))
+
+        # revise / withdraw without evidence_ref refused
+        self.assertRaises(ValueError, self.send,
+                          dict(meeting="me", packet="pk1", phase="final", seat="a", ref="f-a", decision="revise"))
+        self.assertRaises(ValueError, self.send,
+                          dict(meeting="me", packet="pk1", phase="final", seat="a", ref="f-a", decision="withdraw"))
+        # fabricated ref refused
+        self.assertRaises(ValueError, self.send,
+                          dict(meeting="me", packet="pk1", phase="final", seat="a", ref="f-a",
+                               decision="revise", evidence_ref="not-a-real-ref"))
+        # self initial ref refused for revise/withdraw
+        self.assertRaises(ValueError, self.send,
+                          dict(meeting="me", packet="pk1", phase="final", seat="a", ref="f-a",
+                               decision="revise", evidence_ref="i-a"))
+        # valid challenge ref accepted; keep/defer allowed without evidence_ref
+        self.send(dict(meeting="me", packet="pk1", phase="final", seat="a", ref="f-a",
+                       decision="revise", evidence_ref="c-b"))
+        self.send(dict(meeting="me", packet="pk1", phase="final", seat="b", ref="f-b",
+                       decision="withdraw", evidence_ref="i-c"))
+        state = self.send(dict(meeting="me", packet="pk1", phase="final", seat="c", ref="f-c", decision="keep"))
+        self.assertEqual((state["phase"], state["ended"]), ("closed", "complete"))
+        self.assertEqual(state["published"]["final"]["a"]["evidence_ref"], "c-b")
+        self.assertEqual(state["published"]["final"]["b"]["evidence_ref"], "i-c")

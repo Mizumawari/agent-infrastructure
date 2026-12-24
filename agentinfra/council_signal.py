@@ -20,7 +20,7 @@ from .council import ROUNDS, DECISIONS, identifier
 PREFIX = "council/v1"
 REQUEST_TYPE, REPLY_TYPE = "review.requested", "job.done"
 FLAGS = ("no_objection", "declined")
-KEYS = ("packet", "decision", "reply_to")
+KEYS = ("packet", "decision", "reply_to", "evidence_ref")
 
 
 def request_event_id(meeting, phase, seat):
@@ -56,7 +56,7 @@ def issue_ref(seat, phase, digest):
 
 
 def parse_summary(summary):
-    """`council/v1 packet=<p> [decision=<d>|reply_to=<seat>|no_objection|declined]`."""
+    """`council/v1 packet=<p> [decision=<d> [evidence_ref=<ref>]|reply_to=<seat>|no_objection|declined]`."""
     if not isinstance(summary, str):
         raise ValueError("expected council summary")
     head, *tokens = summary.split()
@@ -108,7 +108,7 @@ def verify_reply(signal, *, chair, meeting, packet, seats, issued):
         raise ValueError("answer needs an opaque drop locator")
     extra = set(fields) - {"packet"}
     expected = {"initial": [set()], "challenge": [{"reply_to"}, {"no_objection"}],
-                "final": [{"decision"}]}[reply["phase"]]
+                "final": [{"decision"}, {"decision", "evidence_ref"}]}[reply["phase"]]
     if extra not in expected:
         raise ValueError("fields do not match the round")
     if "decision" in fields and fields["decision"] not in DECISIONS:
@@ -117,7 +117,7 @@ def verify_reply(signal, *, chair, meeting, packet, seats, issued):
                 **{k: fields[k] for k in extra})
 
 
-def to_council_event(reply, *, meeting, packet):
+def to_council_event(reply, *, meeting, packet, state=None):
     """Council command for a verified reply. The ref is issued here, never taken from the signal."""
     if reply["kind"] == "declined":
         return dict(meeting=meeting, seat=reply["seat"], leave="declined", phase=reply["phase"],
@@ -125,9 +125,16 @@ def to_council_event(reply, *, meeting, packet):
     event = dict(meeting=meeting, packet=packet, phase=reply["phase"], seat=reply["seat"],
                  ref=issue_ref(reply["seat"], reply["phase"], reply["sha256"]),
                  digest=reply["sha256"], source=reply["source"])
-    for key in ("reply_to", "no_objection", "decision"):
+    for key in ("reply_to", "no_objection", "decision", "evidence_ref"):
         if key in reply:
-            event[key] = reply[key]
+            value = reply[key]
+            if state and state.get("aliases") and (
+                    reply["phase"] == state["phase"] or reply["phase"] in state.get("published", {})):
+                if key == "reply_to":
+                    value = council.resolve_alias(state, value)
+                elif key == "evidence_ref":
+                    value = council.resolve_participant_ref(state, value)
+            event[key] = value
     return event
 
 
@@ -188,12 +195,17 @@ class SealedStore:
 
 
 def ingest(db, store, signal, fetch, *, chair, meeting, issued, clock=time.time):
-    """Verify a reply signal, seal its body, and record it. `fetch(locator) -> bytes` reads the
-    seat's private drop; it is the caller's I/O. Returns the council view."""
+    """Verify a reply signal, pre-check state transition, seal its body, and record it.
+
+    `fetch(locator) -> bytes` reads the seat's private drop; it is the caller's I/O.
+    Running `council.check` before `fetch`/`store.put` prevents rejected, expired,
+    unbudgeted, or conflicting replies from leaving orphan files in `SealedStore`.
+    """
     state = council.step(db, dict(meeting=meeting), clock=clock)
     reply = verify_reply(signal, chair=chair, meeting=meeting, packet=state["packet"],
                          seats=state["seats"], issued=issued)
-    event = to_council_event(reply, meeting=meeting, packet=state["packet"])
+    event = to_council_event(reply, meeting=meeting, packet=state["packet"], state=state)
+    council.check(db, event, clock=clock)
     if reply["kind"] == "answer":
         body = fetch(reply["locator"])
         if not isinstance(body, bytes) or hashlib.sha256(body).hexdigest() != reply["sha256"]:

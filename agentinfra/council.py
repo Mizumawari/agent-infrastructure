@@ -10,6 +10,7 @@ import copy
 import json
 import os
 import re
+import secrets
 import sqlite3
 import time
 
@@ -60,13 +61,20 @@ def _upgrade(room):
     room.setdefault("done", [k for k, rows in room["rounds"].items()
                              if len(rows) == len(room["seats"])])
     for key, value in (("left", {}), ("required", []), ("gate", "implicit"), ("verdict", None),
-                       ("ended", None), ("budget", None)):
+                       ("ended", None), ("budget", None), ("aliases", {}),
+                       ("require_evidence", False)):
         room.setdefault(key, value)
     return room
 
 
 def active(room):
     return [s for s in room["seats"] if s not in room["left"]]
+
+
+def _masked_ref(alias, rnd, entry):
+    if "digest" in entry:
+        return f"{alias}-{rnd}-{entry['digest'][:16]}"
+    return f"{alias}-{rnd}"
 
 
 def view(room):
@@ -91,7 +99,69 @@ def view(room):
                 published={k: room["rounds"][k] for k in room["done"]},
                 pending=pending, interrupted=room.get("interrupted"), left=room["left"],
                 gate=dict(mode=room["gate"], verdict=room["verdict"]), ended=room["ended"],
-                budget=budget, partial=partial)
+                budget=budget, partial=partial, aliases=room["aliases"],
+                require_evidence=room["require_evidence"])
+
+
+def participant_view(state):
+    """Seat-safe view of published rounds. Masks seat names and refs while an anonymized meeting is open."""
+    aliases = state.get("aliases") or {}
+    phase = state["phase"]
+    out = dict(meeting=state["meeting"], packet=state["packet"], phase=phase,
+               deadline=state["deadline"], published={})
+    if not aliases or phase in TERMINAL:
+        out["published"] = copy.deepcopy(state["published"])
+        if aliases:
+            out["aliases"] = dict(aliases)
+        return out
+    ref_map = {}
+    for rnd in ROUNDS:
+        if rnd not in state["published"]:
+            continue
+        masked_round = {}
+        for seat, entry in sorted(state["published"][rnd].items(), key=lambda item: aliases[item[0]]):
+            alias = aliases[seat]
+            mref = _masked_ref(alias, rnd, entry)
+            ref_map[entry["ref"]] = mref
+            item = {"ref": mref}
+            if "digest" in entry:
+                item["digest"] = entry["digest"]
+            if "no_objection" in entry:
+                item["no_objection"] = entry["no_objection"]
+            if "reply_to" in entry:
+                item["reply_to"] = aliases[entry["reply_to"]]
+            if "decision" in entry:
+                item["decision"] = entry["decision"]
+            if "evidence_ref" in entry:
+                item["evidence_ref"] = ref_map.get(entry["evidence_ref"], entry["evidence_ref"])
+            masked_round[alias] = item
+        out["published"][rnd] = masked_round
+    return out
+
+
+def resolve_alias(state, label):
+    """Translate a participant alias back to the canonical seat name (identity when unmasked)."""
+    label = identifier(label)
+    aliases = state.get("aliases") or {}
+    if not aliases:
+        return label
+    reverse = {alias: seat for seat, alias in aliases.items()}
+    if label not in reverse:
+        raise ValueError("unknown alias")
+    return reverse[label]
+
+
+def resolve_participant_ref(state, ref):
+    """Translate an anonymized participant ref back to the canonical chair ref (identity when unmasked)."""
+    ref = identifier(ref)
+    aliases = state.get("aliases") or {}
+    if not aliases:
+        return ref
+    for rnd in ("initial", "challenge"):
+        for seat, entry in state["published"].get(rnd, {}).items():
+            if _masked_ref(aliases[seat], rnd, entry) == ref:
+                return entry["ref"]
+    raise ValueError("unknown participant ref")
 
 
 def _end(room, phase, reason):
@@ -111,7 +181,8 @@ def _advance(room):
             return
         nxt = "challenge"                       # legacy: implicit escalate
     elif phase == "challenge":
-        if all(e.get("no_objection") for e in rows.values()):
+        if (set(rows) == set(room["rounds"]["initial"])
+                and all(e.get("no_objection") for e in rows.values())):
             return _end(room, "closed", "no_objection")   # implicit keep, final skipped
         nxt = "final"
     else:
@@ -148,6 +219,20 @@ def _submit(room, event):
         if event.get("decision") not in DECISIONS:
             raise ValueError("unknown disposition")
         entry["decision"] = event["decision"]
+        if "evidence_ref" in event:
+            ev_ref = identifier(event["evidence_ref"])
+            known = {item["ref"]: (rnd, owner)
+                     for rnd in ("initial", "challenge")
+                     for owner, item in room["rounds"].get(rnd, {}).items()}
+            if ev_ref not in known:
+                raise ValueError("evidence_ref must reference a published initial or challenge entry")
+            if room["require_evidence"] and event["decision"] in ("revise", "withdraw"):
+                rnd, owner = known[ev_ref]
+                if rnd == "initial" and owner == seat:
+                    raise ValueError("revision evidence_ref cannot be the seat's own initial entry")
+            entry["evidence_ref"] = ev_ref
+        elif room["require_evidence"] and event["decision"] in ("revise", "withdraw"):
+            raise ValueError("evidence_ref required for revise or withdraw")
     _fields(event, {"meeting", "packet", "phase", "seat", *entry}, {"source"})
     if previous == entry:
         return []
@@ -185,6 +270,9 @@ def _verdict(room, event):
         raise ValueError("gate already decided")
     if room["phase"] != "gate":
         raise ValueError("no gate pending")
+    b = room["budget"]
+    if b and any(r["seat"] == CHAIR and r["phase"] == "gate" for r in b["open"]):
+        raise ValueError("unsettled reservation pending")
     room["verdict"] = verdict
     if verdict["verdict"] == "async_close":
         _end(room, "async_closed", "async_close")
@@ -296,17 +384,57 @@ def _settle(room, event):
     return [(call["phase"], call["seat"], None, "settle")]
 
 
+def _release(room, event):
+    """Cancel an unexecuted open reservation without charging max_calls or crediting settled."""
+    _fields(event, {"meeting", "release"}, {"source"})
+    b = room["budget"]
+    if not b:
+        raise ValueError("no budget configured")
+    val = event["release"]
+    if not isinstance(val, dict) or set(val) != {"seat", "phase"}:
+        raise ValueError("expected seat, phase")
+    seat = identifier(val["seat"])
+    phase = val["phase"]
+    if (seat != CHAIR and seat not in room["seats"]) or phase not in OPEN:
+        raise ValueError("unknown participant or round")
+    match = [r for r in b["open"] if r["seat"] == seat and r["phase"] == phase]
+    if not match:
+        raise ValueError("no matching reservation")
+    b["open"].remove(match[0])
+    return [(phase, seat, None, "release")]
+
+
 def apply(room, event):
     """Apply one chair command; return audit rows (empty for an idempotent repeat)."""
     for key, handler in (("verdict", _verdict), ("leave", _leave), ("command", _command),
-                         ("reserve", _reserve), ("settle", _settle)):
+                         ("reserve", _reserve), ("settle", _settle), ("release", _release)):
         if key in event:
             return handler(room, event)
     return _submit(room, event)
 
 
+def _build_aliases(seats, anonymize, explicit):
+    if explicit is not None:
+        if not isinstance(explicit, dict) or set(explicit) != set(seats):
+            raise ValueError("aliases must map every seat")
+        cleaned = {s: identifier(explicit[s]) for s in seats}
+        vals = set(cleaned.values())
+        if len(vals) != len(seats) or CHAIR in vals or vals & set(seats):
+            raise ValueError("aliases must be distinct identifiers disjoint from seats and chair")
+        return cleaned
+    if not anonymize:
+        return {}
+    for prefix in ("seat", "anon", "peer", "slot", "node", "p"):
+        labels = [f"{prefix}-{i}" for i in range(1, len(seats) + 1)]
+        if not (set(labels) & set(seats)):
+            secrets.SystemRandom().shuffle(labels)
+            return dict(zip(seats, labels))
+    raise ValueError("could not generate disjoint aliases")
+
+
 def _create(event, meeting, now):
-    _fields(event, {"meeting", "packet", "seats", "seconds"}, {"required", "budget", "gate", "source"})
+    _fields(event, {"meeting", "packet", "seats", "seconds"},
+            {"required", "budget", "gate", "source", "anonymize", "aliases", "require_evidence"})
     seats, seconds = event["seats"], event["seconds"]
     if not isinstance(seats, list) or not 2 <= len(seats) <= 5 or len(
             {identifier(s) for s in seats}) != len(seats) or CHAIR in seats:
@@ -320,6 +448,13 @@ def _create(event, meeting, now):
     gate = event.get("gate", False)
     if type(gate) is not bool:
         raise ValueError("gate must be true or false")
+    anonymize = event.get("anonymize", False)
+    if type(anonymize) is not bool:
+        raise ValueError("anonymize must be true or false")
+    require_evidence = event.get("require_evidence", False)
+    if type(require_evidence) is not bool:
+        raise ValueError("require_evidence must be true or false")
+    aliases = _build_aliases(seats, anonymize, event.get("aliases"))
     budget = event.get("budget")
     if budget is not None:
         if not isinstance(budget, dict) or set(budget) != set(BUDGET):
@@ -330,7 +465,8 @@ def _create(event, meeting, now):
     return dict(meeting=meeting, seats=seats, packet=identifier(event["packet"]),
                 deadline=now + seconds, phase="initial", rounds={"initial": {}}, done=[],
                 left={}, required=required, gate="required" if gate else "implicit",
-                verdict=None, ended=None, budget=budget)
+                verdict=None, ended=None, budget=budget, aliases=aliases,
+                require_evidence=require_evidence)
 
 
 def _expire(room, now):
@@ -344,6 +480,43 @@ def _expire(room, now):
         room["left"][seat] = dict(status="interrupted", phase=phase)
     _end(room, "expired", "deadline")
     return [(phase, seat, None, "interrupted") for seat in missing] or [(phase, None, None, "expired")]
+
+
+def check(db, event, *, clock=time.time):
+    """Read-only dry-run validation of one chair command. Returns True if it would mutate state."""
+    if not isinstance(event, dict):
+        raise ValueError("expected object")
+    meeting = identifier(event.get("meeting"))
+    source = event.get("source")
+    if source is not None and (not isinstance(source, str) or not SOURCE.fullmatch(source)):
+        raise ValueError("expected source event id")
+    if not os.path.exists(db):
+        raise ValueError("meeting not found")
+    with closing(sqlite3.connect(db)) as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if tables - {TABLE, LOG}:
+            raise ValueError("use an isolated rehearsal database")
+        if TABLE not in tables:
+            raise ValueError("meeting not found")
+        row = conn.execute(f"SELECT body FROM {TABLE} WHERE id=?", (meeting,)).fetchone()
+    if not row:
+        raise ValueError("meeting not found")
+    room = _upgrade(json.loads(row[0]))
+    _expire(room, int(clock()))
+    if set(event) == {"meeting"}:
+        return False
+    ended = room["phase"] if room["phase"] in TERMINAL else None
+    trial = copy.deepcopy(room)
+    try:
+        rows = apply(trial, event)
+        if ended and any(r[3] not in ("settle", "release") for r in rows):
+            raise ValueError("meeting ended")
+    except (ValueError, KeyError, TypeError) as exc:
+        err = exc if isinstance(exc, ValueError) else ValueError("malformed command")
+        if ended and "settle" not in event and "release" not in event:
+            err = ValueError(f"{ended}, input rejected")
+        raise err from None
+    return bool(rows)
 
 
 def step(db, event, *, clock=time.time):
@@ -398,12 +571,12 @@ def step(db, event, *, clock=time.time):
                 trial = copy.deepcopy(room)
                 try:
                     rows = apply(trial, event)
-                    if ended and any(r[3] != "settle" for r in rows):
+                    if ended and any(r[3] not in ("settle", "release") for r in rows):
                         raise ValueError("meeting ended")
                     room, audit = trial, audit + rows
                 except (ValueError, KeyError, TypeError) as exc:
                     error = exc if isinstance(exc, ValueError) else ValueError("malformed command")
-                    if ended and "settle" not in event:
+                    if ended and "settle" not in event and "release" not in event:
                         error = ValueError(f"{ended}, input rejected")
         conn.execute(f"INSERT INTO {TABLE} VALUES (?,?) "
                      "ON CONFLICT(id) DO UPDATE SET body=excluded.body",
