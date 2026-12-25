@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import http.client
 import math
+import numbers
 import random
 import time
 from contextlib import contextmanager
@@ -71,8 +72,28 @@ def generate_fault_series(
     if mode == "iid":
         return [1 if rng.random() < target_rate else 0 for _ in range(n)]
     if mode == "correlated_burst":
-        p10 = min(0.5, 1.0 / max(2.0, mean_burst))
+        if isinstance(mean_burst, bool) or not isinstance(mean_burst, numbers.Real):
+            raise ValueError(f"mean_burst must be a finite real number > 0, got {mean_burst!r}")
+        try:
+            mean_burst_f = float(mean_burst)
+        except OverflowError:
+            raise ValueError(f"mean_burst must be a finite real number > 0, got {mean_burst!r}") from None
+        if not math.isfinite(mean_burst_f) or mean_burst_f <= 0:
+            raise ValueError(f"mean_burst must be a finite real number > 0, got {mean_burst!r}")
+        p10 = min(0.5, 1.0 / max(2.0, mean_burst_f))
         p01 = p10 * (target_rate / (1.0 - target_rate))
+        # Stationary rate p01/(p01+p10) cannot reach target_rate when p01 would exceed 1;
+        # silently clamping would miscalibrate the marginal fault rate. Compare on the
+        # target_rate side: for large mean_burst, p01-1 at the exact boundary is ~1e-11
+        # of float noise, so a fixed tolerance on p01 would reject feasible boundaries.
+        cap = 1.0 / (1.0 + p10)
+        if target_rate > cap + max(1e-15, 1e-12 * (1.0 - cap)):
+            raise ValueError(
+                f"infeasible correlated_burst calibration: target_rate={target_rate}, "
+                f"mean_burst={mean_burst} needs p01={p01:.17g} > 1; "
+                f"feasible only for target_rate <= 1/(1+p10) = {cap:.17g} (p10={p10:.17g})"
+            )
+        p01 = min(p01, 1.0)
         state = 1 if rng.random() < target_rate else 0
         out: list[int] = []
         for _ in range(n):
