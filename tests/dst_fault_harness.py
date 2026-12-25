@@ -134,6 +134,7 @@ class FaultyStoreClient:
         self.read_faults = 0
         self.ack_drop_after_commit = 0
         self.in_recovery = False
+        self.on_page = lambda after, page: None
 
     def _is_faulty(self) -> bool:
         if self.in_recovery or not self.fault_stream:
@@ -149,7 +150,9 @@ class FaultyStoreClient:
             if self.rng.random() < 0.5:
                 raise TimeoutError("injected read timeout")
             raise http.client.IncompleteRead(b"partial")
-        return self.store.signals({"after": after, "limit": limit, "consumer": consumer}, p=self.principal)
+        page = self.store.signals({"after": after, "limit": limit, "consumer": consumer}, p=self.principal)
+        self.on_page(after, page)
+        return page
 
     def ack(self, seq, *, consumer=None):
         # Gray failure: server commits ACK, then network drops the reply.
@@ -224,18 +227,15 @@ def run_inbox_dst_simulation(
     pub_principal = Principal("pub-a", frozenset({"signal"}), None)
     sub_principal = Principal("worker-a", frozenset({"subscribe"}), None)
 
-    def _independent_ack_ceiling(now_ts: float) -> int:
+    def _independent_ack_ceiling() -> int:
         """Compute highest safe ACK seq strictly from harness records (never calling Journal.ack_target)."""
         if not published_records:
             return 0
         for seq in sorted(published_records):
-            eid, exp = published_records[seq]
+            eid, _ = published_records[seq]
             if eid in journal_finished_ids or seq in verified_expired_seqs:
                 continue
-            # Even if expired at the server, an event not yet verified-resolved blocks safe ACK
-            # unless the consumer never saw it and it has already expired on the server.
-            if exp > now_ts:
-                return seq - 1
+            # Expired or not, an event that is not yet resolved blocks a safe ACK.
             return seq - 1
         return max(published_records)
 
@@ -243,6 +243,16 @@ def run_inbox_dst_simulation(
         store = Store(f"{tmp_dir}/hub_{mode}_{seed}.db")
         store.signal_rate = (10_000, 60)  # isolate delivery/fault invariants from rate limit
         client = FaultyStoreClient(store, sub_principal, faults, fault_rng)
+
+        def check_page(after: int, page: dict) -> None:
+            # Judge loss when the cursor passes a signal, not at the end of the run, when it has expired anyway.
+            got = {item["seq"] for item in page["signals"]}
+            lost = [seq for seq, (_, exp) in published_records.items()
+                    if after < seq <= page["next_after"] and exp > clock.now and seq not in got]
+            if lost:
+                violations.append(f"silent loss: cursor passed unexpired seqs {lost}")
+
+        client.on_page = check_page
 
         def lookup(event_id: str) -> str | None:
             rcpt = dest_receipts.get(event_id)
@@ -316,7 +326,7 @@ def run_inbox_dst_simulation(
                     violations.append(f"step {step}: acked regressed {acked} < {prev_acked}")
                 if acked > rec:
                     violations.append(f"step {step}: acked {acked} > received {rec}")
-                safe_ceiling = _independent_ack_ceiling(clock.now)
+                safe_ceiling = _independent_ack_ceiling()
                 if acked > safe_ceiling:
                     violations.append(
                         f"step {step}: acked {acked} exceeded independent unfinished ceiling {safe_ceiling}"

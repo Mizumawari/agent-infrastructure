@@ -125,6 +125,18 @@ class DSTFaultHarnessTests(unittest.TestCase):
                     )
                     self.assertTrue(res.invariant_violations, f"harness failed to detect injected bug: {label}")
 
+    def test_a_single_loss_is_detected_even_if_the_signal_expires_before_the_run_ends(self):
+        orig_signals = Store.signals
+
+        def drop_seq_5(self_store, q, p=None):
+            res = orig_signals(self_store, q, p=p)
+            res["signals"] = [s for s in res["signals"] if s["seq"] != 5]
+            return res
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(Store, "signals", drop_seq_5):
+            res = run_inbox_dst_simulation(tmp, mode="iid", seed=0, steps=55, signal_ttl_s=180)
+        self.assertTrue(any("silent loss" in v for v in res.invariant_violations), res)
+
 
 if __name__ == "__main__":
     unittest.main()
