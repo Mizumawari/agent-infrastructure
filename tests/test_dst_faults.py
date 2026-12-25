@@ -138,5 +138,60 @@ class DSTFaultHarnessTests(unittest.TestCase):
         self.assertTrue(any("silent loss" in v for v in res.invariant_violations), res)
 
 
+    def test_correlated_burst_rejects_infeasible_high_target_rate(self):
+        # p01 = p10 * r/(1-r) > 1 cannot be realised; previously it silently under-shot
+        # the target (0.99/12 -> ~0.922, 0.9/2 -> ~0.666).
+        for rate, burst in ((0.99, 12.0), (0.9, 2.0)):
+            with self.subTest(rate=rate, mean_burst=burst):
+                with self.assertRaises(ValueError) as cm:
+                    generate_fault_series(1024, mode="correlated_burst", target_rate=rate, mean_burst=burst)
+                msg = str(cm.exception)
+                self.assertIn("target_rate=", msg)
+                self.assertIn("mean_burst=", msg)
+                self.assertIn("p01=", msg)
+                self.assertIn("1/(1+p10)", msg)
+
+    def test_correlated_burst_accepts_boundary_p01_equal_one(self):
+        # target_rate=0.75, mean_burst=3 -> p10=1/3, p01=1 (within float error) is feasible.
+        series = generate_fault_series(4000, mode="correlated_burst", target_rate=0.75, mean_burst=3.0, seed=7)
+        self.assertEqual(len(series), 4000)
+        self.assertAlmostEqual(sum(series) / len(series), 0.75, delta=0.03)
+
+    def test_correlated_burst_rejects_invalid_mean_burst(self):
+        for bad in (float("nan"), float("inf"), 0, -1, True, "12"):
+            with self.subTest(mean_burst=bad):
+                with self.assertRaises(ValueError):
+                    generate_fault_series(1024, mode="correlated_burst", target_rate=0.25, mean_burst=bad)
+
+    def test_correlated_burst_large_mean_burst_boundary(self):
+        # mean_burst=1e6 -> p10=1e-6; at target_rate=cap the float p01-1 is ~6e-11, which an
+        # absolute 1e-12 tolerance on p01 wrongly rejected. Judge on the target_rate side.
+        cap = 1.0 / (1.0 + 1e-6)
+        series = generate_fault_series(256, mode="correlated_burst", target_rate=cap, mean_burst=1e6, seed=5)
+        self.assertEqual(len(series), 256)
+        with self.assertRaises(ValueError) as cm:
+            generate_fault_series(256, mode="correlated_burst", target_rate=cap + 1e-9, mean_burst=1e6)
+        self.assertIn("1/(1+p10)", str(cm.exception))
+
+    def test_correlated_burst_rejects_overflowing_mean_burst(self):
+        # math.isfinite(10**400) raises OverflowError; it must surface as ValueError.
+        with self.assertRaises(ValueError):
+            generate_fault_series(64, mode="correlated_burst", target_rate=0.25, mean_burst=10**400)
+
+    def test_correlated_burst_accepts_fraction_and_int_mean_burst(self):
+        from fractions import Fraction
+
+        ref = generate_fault_series(500, mode="correlated_burst", target_rate=0.25, mean_burst=12.0, seed=11)
+        self.assertEqual(ref, generate_fault_series(500, mode="correlated_burst", target_rate=0.25, mean_burst=12, seed=11))
+        self.assertEqual(
+            ref, generate_fault_series(500, mode="correlated_burst", target_rate=0.25, mean_burst=Fraction(12), seed=11)
+        )
+
+    def test_iid_mode_ignores_mean_burst(self):
+        a = generate_fault_series(200, mode="iid", target_rate=0.25, seed=3)
+        b = generate_fault_series(200, mode="iid", target_rate=0.25, seed=3, mean_burst=float("nan"))
+        self.assertEqual(a, b)
+
+
 if __name__ == "__main__":
     unittest.main()
