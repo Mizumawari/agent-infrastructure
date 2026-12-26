@@ -669,11 +669,11 @@ class Handler(BaseHTTPRequestHandler):
                     and (out.get("target"), out.get("action"), out.get("scope")) == expected
                     and isinstance(out.get("holder"), str) and bool(out["holder"].strip())
                     and out["holder"] == out["holder"].strip()
-                    and out["acquired_at"] <= (time.time() if now is None else now) + 5
-                    and out["heartbeat_at"] <= (time.time() if now is None else now) + 5
                     and lk.valid_fencing(out.get("fencing"))
                     and all(cls._finite_number(out.get(k))
                             for k in ("acquired_at", "heartbeat_at", "expires_at"))
+                    and out["acquired_at"] <= (time.time() if now is None else now) + 5
+                    and out["heartbeat_at"] <= (time.time() if now is None else now) + 5
                     and out["acquired_at"] <= out["heartbeat_at"] <= out["expires_at"]
                     and float(out["expires_at"] - out["heartbeat_at"]).is_integer()
                     and 10 <= out["expires_at"] - out["heartbeat_at"] <= 7 * 86400
@@ -702,6 +702,9 @@ class Handler(BaseHTTPRequestHandler):
             return False
         span = out["expires_at"] - out["heartbeat_at"]
         if not float(span).is_integer() or not 10 <= span <= 7 * 86400:
+            return False
+        moment = time.time() if now is None else now
+        if out["acquired_at"] > moment + 5 or out["heartbeat_at"] > moment + 5:
             return False
         if not isinstance(out.get("worker"), str) or not out["worker"] \
                 or len(out["worker"]) > 100 or out["worker"] != out["worker"].strip() \
