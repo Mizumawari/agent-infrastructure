@@ -656,8 +656,8 @@ class Handler(BaseHTTPRequestHandler):
                             and set(e) <= {"seq", "at", "event", "actor", "fencing", "detail"}
                             and cls._finite_number(e.get("at"))
                             and {"seq", "at", "event", "actor", "fencing", "detail"} <= set(e)
-                            and isinstance(e.get("event"), str) and bool(e["event"])
-                            and isinstance(e.get("actor"), str) and bool(e["actor"])
+                            and isinstance(e.get("event"), str) and bool(e["event"].strip())
+                            and isinstance(e.get("actor"), str) and bool(e["actor"].strip())
                             and (e.get("fencing") is None or lk.valid_fencing(e.get("fencing")))
                             and (e.get("detail") is None or isinstance(e.get("detail"), str))
                             for e in events))
@@ -667,7 +667,7 @@ class Handler(BaseHTTPRequestHandler):
             # Released rows keep their full view with state=free.
             return (out.get("state") == "free" and "attempt_id" not in out
                     and (out.get("target"), out.get("action"), out.get("scope")) == expected
-                    and isinstance(out.get("holder"), str) and bool(out["holder"])
+                    and isinstance(out.get("holder"), str) and bool(out["holder"].strip())
                     and lk.valid_fencing(out.get("fencing"))
                     and all(cls._finite_number(out.get(k))
                             for k in ("acquired_at", "heartbeat_at", "expires_at"))
@@ -684,7 +684,8 @@ class Handler(BaseHTTPRequestHandler):
                             ("stale", "forgotten_release_candidate") if k in out))
         if (out.get("target"), out.get("action"), out.get("scope")) != expected:
             return False
-        if not isinstance(out.get("holder"), str) or not out["holder"]:
+        if not isinstance(out.get("holder"), str) or not out["holder"].strip() \
+                or out["holder"] != out["holder"].strip():
             return False
         if not lk.valid_fencing(out.get("fencing")):
             return False
@@ -749,12 +750,16 @@ class Handler(BaseHTTPRequestHandler):
                     and out.get("state") == "free" and out["holder"] == seat
                     and "attempt_id" not in out and out["fencing"] == body["fencing"])
         if op == "check":
+            moment = time.time() if now is None else now
             return (out.get("held") is True and out.get("state") == "held"
                     and "attempt_id" not in out
-                    and all(type(out.get(k)) is bool for k in
-                            ("stale", "forgotten_release_candidate") if k in out)
-                    and not (out.get("forgotten_release_candidate")
-                             and not out.get("stale")))
+                    and type(out.get("stale")) is bool
+                    and type(out.get("forgotten_release_candidate")) is bool
+                    and not (out["forgotten_release_candidate"] and not out["stale"])
+                    and (abs(moment - out["expires_at"]) <= 5
+                         or out["stale"] is (moment > out["expires_at"]))
+                    and not (out["forgotten_release_candidate"]
+                             and moment <= out["expires_at"] + lk.GRACE_S))
         return False
 
     def _lock_post(self, cfg, name, op, body):
