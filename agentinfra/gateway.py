@@ -668,6 +668,8 @@ class Handler(BaseHTTPRequestHandler):
                     and all(cls._finite_number(out.get(k))
                             for k in ("acquired_at", "heartbeat_at", "expires_at"))
                     and out["acquired_at"] <= out["heartbeat_at"] <= out["expires_at"]
+                    and float(out["expires_at"] - out["heartbeat_at"]).is_integer()
+                    and 10 <= out["expires_at"] - out["heartbeat_at"] <= 7 * 86400
                     and isinstance(out.get("worker"), str) and bool(out["worker"])
                     and out.get("wait_state") in ("running", "waiting")
                     and all(out.get(k) is False for k in
@@ -685,6 +687,9 @@ class Handler(BaseHTTPRequestHandler):
                 or out["acquired_at"] >= out["expires_at"]:
             return False
         if op in ("acquire", "heartbeat") and out["heartbeat_at"] >= out["expires_at"]:
+            return False
+        span = out["expires_at"] - out["heartbeat_at"]
+        if not float(span).is_integer() or not 10 <= span <= 7 * 86400:
             return False
         if not isinstance(out.get("worker"), str) or not out["worker"]:
             return False
