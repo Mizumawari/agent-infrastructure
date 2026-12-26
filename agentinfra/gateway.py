@@ -683,9 +683,14 @@ class Handler(BaseHTTPRequestHandler):
                     or out.get("state") != "held":
                 return False
             if "duplicate" in out and not (out["duplicate"] is True
+                                           and out["acquired"] is True
                                            and "request_id" in body):
                 return False
-            if out["expires_at"] - out["heartbeat_at"] > body.get("ttl_s", 10800) + 1:
+            if out["acquired"] and out["expires_at"] - out["heartbeat_at"] \
+                    > body.get("ttl_s", 10800) + 1:
+                return False
+            if out["acquired"] and "duplicate" not in out \
+                    and out["wait_state"] != "running":
                 return False
             if out["acquired"]:
                 return (out["holder"] == seat and lk.valid_attempt_id(out.get("attempt_id"))
