@@ -50,15 +50,15 @@ REQUEST_ID_WINDOW_S = 300
 _REPO = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
 _REPO_NUM = re.compile(
     rf"^(?:(?P<owner>{_REPO})\s*/\s*)?(?P<repo>{_REPO})\s*#\s*(?P<num>[0-9]+)$")
-_PR_NUM = re.compile(r"^(?:PR|Issue)\s*#?\s*(?P<num>[0-9]+)$", re.I)
+_PR_NUM = re.compile(r"^(?:PR|Issue)\s*#?\s*(?P<num>[0-9]+)$", re.I | re.ASCII)
 _HASH_NUM = re.compile(r"^#\s*(?P<num>[0-9]+)$")
 _GITHUB_URL = re.compile(
     rf"^(?:https?://)?(?:www\.)?github\.com/(?P<owner>{_REPO})/(?P<repo>{_REPO}?)(?i:\.git)?"
-    rf"/(?:pull|issues)/(?P<num>[0-9]+)(?:[/?#].*)?$", re.I)
+    rf"/(?:pull|issues)/(?P<num>[0-9]+)(?:[/?#].*)?$", re.I | re.ASCII)
 _GITHUB_REPO_URL = re.compile(
     rf"^(?:https?://)?(?:www\.)?github\.com/(?P<owner>{_REPO})/(?P<repo>{_REPO}?)(?i:\.git)?/?$",
-    re.I)
-_SSH_REPO = re.compile(rf"^git@github\.com:(?P<owner>{_REPO})/(?P<repo>{_REPO}?)(?i:\.git)?$", re.I)
+    re.I | re.ASCII)
+_SSH_REPO = re.compile(rf"^git@github\.com:(?P<owner>{_REPO})/(?P<repo>{_REPO}?)(?i:\.git)?$", re.I | re.ASCII)
 _SLUG = re.compile(r"^[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*$")
 _SCOPE = re.compile(r"^[a-z0-9]+(?:[._=@,;+-][a-z0-9]+)*$")
 _ATTEMPT = re.compile(r"^[0-9a-f]{32}$")

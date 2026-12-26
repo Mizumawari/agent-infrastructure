@@ -757,6 +757,10 @@ class LockGatewayG5G6(unittest.TestCase):
                                  expires_at=1010.0)))
         self.assertTrue(ok("acquire", dict(body, worker=" Codex "), expected, "ext:hello",
                            dict(good, worker="Codex")))
+        self.assertFalse(ok("acquire", body, expected, "ext:hello",
+                            dict(good, released=True)))
+        self.assertFalse(ok("acquire", body, expected, "ext:hello",
+                            dict(good, expires_at=10**309)))
         rejected = dict(good, acquired=False, holder="ext:dot")
         del rejected["attempt_id"]
         self.assertTrue(ok("acquire", body, expected, "ext:hello", rejected))

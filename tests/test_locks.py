@@ -324,3 +324,10 @@ class CodexRound3Counterexamples(unittest.TestCase):
             with self.assertRaises(ValueError, msg=str(args)):
                 lk.canonical_target(*args)
         self.assertEqual(lk.canonical_target("org/pr#1"), "org/pr#1")
+
+
+class CodexRound4Counterexamples(unittest.TestCase):
+    def test_unicode_repo_rejected_not_mangled(self):
+        for x in ("https://github.com/o/ı/pull/1", "https://github.com/o/İ/pull/1"):
+            with self.assertRaises(ValueError, msg=x):
+                lk.canonical_target(x)

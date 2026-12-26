@@ -612,7 +612,13 @@ class Handler(BaseHTTPRequestHandler):
         return expected
 
     @staticmethod
-    def _lock_response_ok(op, body, expected, seat, out):
+    def _finite_number(value):
+        if type(value) is int:
+            return abs(value) <= 10**15
+        return type(value) is float and math.isfinite(value)
+
+    @classmethod
+    def _lock_response_ok(cls, op, body, expected, seat, out):
         """Fail-closed shape check for upstream lock responses (G6).
 
         A success the seat may act on must name this seat as holder (when
@@ -621,11 +627,24 @@ class Handler(BaseHTTPRequestHandler):
         """
         if not isinstance(out, dict):
             return False
+        base_fields = {"held", "target", "action", "scope", "holder", "worker",
+                       "fencing", "state", "wait_state",
+                       "acquired_at", "heartbeat_at", "expires_at"}
+        allowed = {"acquire": base_fields | {"acquired", "attempt_id", "duplicate"},
+                   "heartbeat": base_fields | {"acquired", "attempt_id"},
+                   "release": base_fields | {"released"},
+                   "check": base_fields | {"stale", "forgotten_release_candidate"},
+                   "events": {"events", "next_after"}}[op]
+        if not set(out) <= allowed:
+            return False
         if op == "events":
             events = out.get("events")
             return (isinstance(events, list) and type(out.get("next_after")) is int
+                    and 0 <= out["next_after"] <= 2**62
                     and all(isinstance(e, dict) and "attempt_id" not in e
-                            and type(e.get("seq")) is int
+                            and set(e) <= {"seq", "at", "event", "actor", "fencing", "detail"}
+                            and type(e.get("seq")) is int and 0 <= e["seq"] <= 2**62
+                            and cls._finite_number(e.get("at"))
                             and isinstance(e.get("event"), str)
                             and isinstance(e.get("actor"), str)
                             and (e.get("fencing") is None or lk.valid_fencing(e.get("fencing")))
@@ -638,7 +657,7 @@ class Handler(BaseHTTPRequestHandler):
                     and (out.get("target"), out.get("action"), out.get("scope")) == expected
                     and isinstance(out.get("holder"), str) and bool(out["holder"])
                     and lk.valid_fencing(out.get("fencing"))
-                    and all(type(out.get(k)) in (int, float) and math.isfinite(out[k])
+                    and all(cls._finite_number(out.get(k))
                             for k in ("acquired_at", "heartbeat_at", "expires_at"))
                     and out["acquired_at"] <= out["heartbeat_at"] <= out["expires_at"])
         if (out.get("target"), out.get("action"), out.get("scope")) != expected:
@@ -648,8 +667,7 @@ class Handler(BaseHTTPRequestHandler):
         if not lk.valid_fencing(out.get("fencing")):
             return False
         for key in ("acquired_at", "heartbeat_at", "expires_at"):
-            value = out.get(key)
-            if type(value) not in (int, float) or not math.isfinite(value):
+            if not cls._finite_number(out.get(key)):
                 return False
         if not out["acquired_at"] <= out["heartbeat_at"] <= out["expires_at"] \
                 or out["acquired_at"] >= out["expires_at"]:
