@@ -615,7 +615,7 @@ class Handler(BaseHTTPRequestHandler):
     def _finite_number(value):
         if type(value) is int:
             return abs(value) <= 10**15
-        return type(value) is float and math.isfinite(value)
+        return type(value) is float and math.isfinite(value) and abs(value) <= 10**15
 
     @classmethod
     def _lock_response_ok(cls, op, body, expected, seat, out):
@@ -676,11 +676,16 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if not isinstance(out.get("worker"), str) or not out["worker"]:
             return False
+        if out.get("wait_state") not in ("running", "waiting"):
+            return False
         if op == "acquire":
             if type(out.get("acquired")) is not bool or out.get("held") is not True \
                     or out.get("state") != "held":
                 return False
-            if "duplicate" in out and type(out["duplicate"]) is not bool:
+            if "duplicate" in out and not (out["duplicate"] is True
+                                           and "request_id" in body):
+                return False
+            if out["expires_at"] - out["heartbeat_at"] > body.get("ttl_s", 10800) + 1:
                 return False
             if out["acquired"]:
                 return (out["holder"] == seat and lk.valid_attempt_id(out.get("attempt_id"))
@@ -690,7 +695,9 @@ class Handler(BaseHTTPRequestHandler):
             return (out.get("acquired") is True and out.get("held") is True
                     and out.get("state") == "held" and out["holder"] == seat
                     and out.get("attempt_id") == body["attempt_id"]
-                    and out["fencing"] == body["fencing"])
+                    and out["fencing"] == body["fencing"]
+                    and out["wait_state"] == body.get("state", "running")
+                    and out["expires_at"] - out["heartbeat_at"] <= 7 * 86400 + 1)
         if op == "release":
             return (out.get("released") is True and out.get("held") is False
                     and out.get("state") == "free" and out["holder"] == seat

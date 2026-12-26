@@ -761,6 +761,11 @@ class LockGatewayG5G6(unittest.TestCase):
                             dict(good, released=True)))
         self.assertFalse(ok("acquire", body, expected, "ext:hello",
                             dict(good, expires_at=10**309)))
+        for bad in (dict(good, expires_at=1e308), dict(good, duplicate=True),
+                    dict(good, wait_state={})):
+            self.assertFalse(ok("acquire", body, expected, "ext:hello", bad), bad)
+        hb = dict(body, attempt_id="a" * 32, fencing=1, state="waiting")
+        self.assertFalse(ok("heartbeat", hb, expected, "ext:hello", good))
         rejected = dict(good, acquired=False, holder="ext:dot")
         del rejected["attempt_id"]
         self.assertTrue(ok("acquire", body, expected, "ext:hello", rejected))
