@@ -53,9 +53,10 @@ def canonical_target(value, repo_hint=None):
     number without a repo stays distinct rather than guessing.
     """
     raw = _clean(value, "target").replace("＃", "#")
-    hint = (repo_hint or "").strip().lower()
-    if len(hint) > 100:
+    if repo_hint is not None and (not isinstance(repo_hint, str) or len(repo_hint) > 100
+                                  or any(c.isspace() for c in repo_hint)):
         raise ValueError("invalid repo")
+    hint = (repo_hint or "").lower()
     # Literal repo named pr/issue: only the explicit hint disambiguates.
     m = _REPO_NUM.match(raw)
     if m and m.group("repo").lower() in ("pr", "issue") and hint == m.group("repo").lower():
