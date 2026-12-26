@@ -640,14 +640,17 @@ class Handler(BaseHTTPRequestHandler):
         if op == "events":
             events = out.get("events")
             after = body.get("after", 0)
-            return (isinstance(events, list) and type(out.get("next_after")) is int
+            if not isinstance(events, list) or len(events) > body.get("limit", 100) \
+                    or not all(isinstance(e, dict) for e in events):
+                return False
+            seqs = [e.get("seq") for e in events]
+            return (type(out.get("next_after")) is int
                     and after <= out["next_after"] <= 2**62
-                    and (out["next_after"] == (events[-1].get("seq") if events else after))
-                    and all(type(e.get("seq")) is int and e["seq"] > after for e in events)
-                    and [e.get("seq") for e in events] == sorted(e.get("seq") for e in events)
-                    and all(isinstance(e, dict) and "attempt_id" not in e
+                    and out["next_after"] == (seqs[-1] if seqs else after)
+                    and all(type(q) is int and after < q <= 2**62 for q in seqs)
+                    and seqs == sorted(set(seqs))
+                    and all("attempt_id" not in e
                             and set(e) <= {"seq", "at", "event", "actor", "fencing", "detail"}
-                            and type(e.get("seq")) is int and 0 <= e["seq"] <= 2**62
                             and cls._finite_number(e.get("at"))
                             and isinstance(e.get("event"), str)
                             and isinstance(e.get("actor"), str)
@@ -663,7 +666,9 @@ class Handler(BaseHTTPRequestHandler):
                     and lk.valid_fencing(out.get("fencing"))
                     and all(cls._finite_number(out.get(k))
                             for k in ("acquired_at", "heartbeat_at", "expires_at"))
-                    and out["acquired_at"] <= out["heartbeat_at"] <= out["expires_at"])
+                    and out["acquired_at"] <= out["heartbeat_at"] <= out["expires_at"]
+                    and out.get("stale") is not True
+                    and out.get("forgotten_release_candidate") is not True)
         if (out.get("target"), out.get("action"), out.get("scope")) != expected:
             return False
         if not isinstance(out.get("holder"), str) or not out["holder"]:
@@ -711,7 +716,7 @@ class Handler(BaseHTTPRequestHandler):
                     and out.get("attempt_id") == body["attempt_id"]
                     and out["fencing"] == body["fencing"]
                     and out["wait_state"] == body.get("state", "running")
-                    and out["expires_at"] - out["heartbeat_at"] <= 7 * 86400 + 1)
+                    and 10 <= out["expires_at"] - out["heartbeat_at"] <= 7 * 86400 + 1)
         if op == "release":
             return (out.get("released") is True and out.get("held") is False
                     and out.get("state") == "free" and out["holder"] == seat

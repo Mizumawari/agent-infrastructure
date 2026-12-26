@@ -779,6 +779,18 @@ class LockGatewayG5G6(unittest.TestCase):
                             {"events": [], "next_after": 0}))
         self.assertFalse(ok("check", body, expected, "ext:hello",
                             dict(good, stale=False, forgotten_release_candidate=True)))
+        ev = {"seq": 1, "at": 1.0, "event": "acquired", "actor": "ext:hello", "fencing": 1}
+        self.assertFalse(ok("events", body, expected, "ext:hello",
+                            {"events": [None], "next_after": 1}))
+        self.assertFalse(ok("events", body, expected, "ext:hello",
+                            {"events": [ev, ev], "next_after": 1}))
+        self.assertFalse(ok("events", dict(body, limit=1), expected, "ext:hello",
+                            {"events": [ev, dict(ev, seq=2)], "next_after": 2}))
+        self.assertFalse(ok("check", body, expected, "ext:hello",
+                            dict(free, stale=False, forgotten_release_candidate=True)))
+        hb2 = dict(body, attempt_id="a" * 32, fencing=1)
+        self.assertFalse(ok("heartbeat", hb2, expected, "ext:hello",
+                            dict(good, expires_at=good["heartbeat_at"] + 1)))
         rejected = dict(good, acquired=False, holder="ext:dot")
         del rejected["attempt_id"]
         # Holder TTL may exceed the contender's requested TTL on rejection.
