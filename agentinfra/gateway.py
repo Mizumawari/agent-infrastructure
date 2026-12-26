@@ -631,7 +631,16 @@ class Handler(BaseHTTPRequestHandler):
                             and (e.get("fencing") is None or lk.valid_fencing(e.get("fencing")))
                             for e in events))
         if out.get("held") is False and op == "check":
-            return set(out) == {"held"}
+            if set(out) == {"held"}:
+                return True
+            # Released rows keep their full view with state=free.
+            return (out.get("state") == "free" and "attempt_id" not in out
+                    and (out.get("target"), out.get("action"), out.get("scope")) == expected
+                    and isinstance(out.get("holder"), str) and bool(out["holder"])
+                    and lk.valid_fencing(out.get("fencing"))
+                    and all(type(out.get(k)) in (int, float) and math.isfinite(out[k])
+                            for k in ("acquired_at", "heartbeat_at", "expires_at"))
+                    and out["acquired_at"] <= out["heartbeat_at"] <= out["expires_at"])
         if (out.get("target"), out.get("action"), out.get("scope")) != expected:
             return False
         if not isinstance(out.get("holder"), str) or not out["holder"]:
@@ -642,6 +651,11 @@ class Handler(BaseHTTPRequestHandler):
             value = out.get(key)
             if type(value) not in (int, float) or not math.isfinite(value):
                 return False
+        if not out["acquired_at"] <= out["heartbeat_at"] <= out["expires_at"] \
+                or out["acquired_at"] >= out["expires_at"]:
+            return False
+        if not isinstance(out.get("worker"), str) or not out["worker"]:
+            return False
         if op == "acquire":
             if type(out.get("acquired")) is not bool or out.get("held") is not True \
                     or out.get("state") != "held":
@@ -650,7 +664,7 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             if out["acquired"]:
                 return (out["holder"] == seat and lk.valid_attempt_id(out.get("attempt_id"))
-                        and isinstance(out.get("worker"), str))
+                        and out["worker"] == (body.get("worker") or seat))
             return "attempt_id" not in out
         if op == "heartbeat":
             return (out.get("acquired") is True and out.get("held") is True

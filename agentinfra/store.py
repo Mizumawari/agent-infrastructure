@@ -630,7 +630,7 @@ class Store:
                     # window and before expiry; an expired attempt must not
                     # be handed back as if still held.
                     if live and 0 <= now - seen["created"] <= lk.REQUEST_ID_WINDOW_S \
-                            and now <= row["expires_at"]:
+                            and now < row["expires_at"]:
                         return dict(self._lock_view(row, include_attempt=True),
                                     acquired=True, duplicate=True)
                     if not live:
@@ -690,7 +690,7 @@ class Store:
         now = time.time() if now is None else now
         with self.tx() as db:
             key, row = self._lock_owned(db, b, p)
-            if now > row["expires_at"] + max(lk.GRACE_S, row["grace"]):
+            if now > row["expires_at"] + lk.GRACE_S:
                 # Past expiry+grace the attempt is dead even if nobody has
                 # reclaimed yet; reviving here would race the reclaimer.
                 raise Conflict("lock attempt expired beyond grace")

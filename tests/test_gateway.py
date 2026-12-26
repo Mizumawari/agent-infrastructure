@@ -743,6 +743,15 @@ class LockGatewayG5G6(unittest.TestCase):
                     dict(good, action="fix"),
                     dict(good, expires_at=float("inf"))):
             self.assertFalse(ok("acquire", body, expected, "ext:hello", bad), bad)
+        for bad in (dict(good, worker="Codex"),
+                    dict(good, acquired_at=1000.0, heartbeat_at=1000.0, expires_at=999.0),
+                    dict(good, attempt_id="a" * 32 + "\n")):
+            self.assertFalse(ok("acquire", body, expected, "ext:hello", bad), bad)
+        # A released check response (full view, state=free) is valid.
+        free = dict(good, held=False, state="free")
+        del free["attempt_id"], free["acquired"]
+        self.assertTrue(ok("check", body, expected, "ext:hello", free))
+        self.assertTrue(ok("check", body, expected, "ext:hello", {"held": False}))
         rejected = dict(good, acquired=False, holder="ext:dot")
         del rejected["attempt_id"]
         self.assertTrue(ok("acquire", body, expected, "ext:hello", rejected))

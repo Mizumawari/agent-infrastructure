@@ -281,3 +281,38 @@ class AwaiG1G6Counterexamples20261226(unittest.TestCase):
             default.lock_acquire({"target": "t#1", "action": "verify"}, seat("ext:hello"))
         self.assertTrue(default.lock_acquire(
             {"target": "t#1", "action": "verify"}, seat("muse"))["acquired"])
+
+
+class CodexRound2Counterexamples(unittest.TestCase):
+    def setUp(self):
+        self.store = make_store()
+
+    def test_legacy_long_grace_does_not_extend_revival(self):
+        a = self.store.lock_acquire({"target": "t#1", "action": "verify", "ttl_s": 10},
+                                    seat("ext:hello"), now=1000.0)
+        with self.store.tx() as db:
+            db.execute("UPDATE work_locks SET grace=7200")
+        with self.assertRaises(Conflict):
+            self.store.lock_heartbeat({"target": "t#1", "action": "verify",
+                                       "attempt_id": a["attempt_id"], "fencing": a["fencing"]},
+                                      seat("ext:hello"), now=4611.0)
+        # Reclaim is still conservatively delayed by the legacy grace.
+        b = self.store.lock_acquire({"target": "t#1", "action": "verify"},
+                                    seat("ext:dot"), now=4611.0)
+        self.assertFalse(b["acquired"])
+
+    def test_duplicate_at_expiry_boundary_rejected(self):
+        body = {"target": "t#1", "action": "verify", "ttl_s": 10, "request_id": "r1"}
+        self.store.lock_acquire(body, seat("ext:hello"), now=1000.0)
+        out = self.store.lock_acquire(body, seat("ext:hello"), now=1010.0)
+        self.assertFalse(out["acquired"])
+
+    def test_canonical_idempotent_and_bare_number_rejected(self):
+        for x in ("org/pr#1", "x.git.git#1", "bot-workspace#85",
+                  "https://github.com/org/pr/pull/1"):
+            c = lk.canonical_target(x)
+            self.assertEqual(lk.canonical_target(c), c, x)
+        for bad in ("85", "085"):
+            with self.assertRaises(ValueError):
+                lk.canonical_target(bad)
+        self.assertFalse(lk.valid_attempt_id("a" * 32 + "\n"))

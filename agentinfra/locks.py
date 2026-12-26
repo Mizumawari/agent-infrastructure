@@ -49,7 +49,7 @@ REQUEST_ID_WINDOW_S = 300
 
 _REPO = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
 _REPO_NUM = re.compile(
-    rf"^(?:(?P<owner>{_REPO})\s*/\s*)?(?P<repo>{_REPO}?)(?i:\.git)?\s*#\s*(?P<num>[0-9]+)$")
+    rf"^(?:(?P<owner>{_REPO})\s*/\s*)?(?P<repo>{_REPO})\s*#\s*(?P<num>[0-9]+)$")
 _PR_NUM = re.compile(r"^(?:PR|Issue)\s*#?\s*(?P<num>[0-9]+)$", re.I)
 _HASH_NUM = re.compile(r"^#\s*(?P<num>[0-9]+)$")
 _GITHUB_URL = re.compile(
@@ -77,14 +77,22 @@ def _clean(value, field, limit=200):
 def _repo_name(value):
     """Canonical repo slug from repo / owner/repo / URL / .git spellings."""
     raw = _clean(value, "repo", 200).replace("＃", "#")
+    owner = None
     for pattern in (_GITHUB_REPO_URL, _SSH_REPO):
         m = pattern.match(raw)
         if m:
-            return m.group("repo").lower()
-    m = re.fullmatch(rf"(?:{_REPO}\s*/\s*)?(?P<repo>{_REPO}?)(?i:\.git)?", raw)
-    if not m:
+            owner, repo = m.group("owner").lower(), m.group("repo").lower()
+            break
+    else:
+        m = re.fullmatch(rf"(?:(?P<owner>{_REPO})\s*/\s*)?(?P<repo>{_REPO})", raw)
+        if not m:
+            raise ValueError("invalid repo")
+        owner = m.group("owner").lower() if m.group("owner") else None
+        repo = m.group("repo").lower()
+    repo = re.sub(r"(\.git)+$", "", repo)
+    if not repo:
         raise ValueError("invalid repo")
-    return m.group("repo").lower()
+    return f"{owner}/{repo}" if owner and repo in ("pr", "issue") else repo
 
 
 def canonical_target(value, repo_hint=None):
@@ -104,7 +112,10 @@ def canonical_target(value, repo_hint=None):
 
     m = _GITHUB_URL.match(raw)
     if m:
-        repo, num = m.group("repo").lower(), int(m.group("num"))
+        repo = re.sub(r"(\.git)+$", "", m.group("repo").lower())
+        if repo in ("pr", "issue"):
+            repo = f"{m.group('owner').lower()}/{repo}"
+        num = int(m.group("num"))
     else:
         m = _PR_NUM.match(raw) or _HASH_NUM.match(raw)
         if m:
@@ -113,14 +124,21 @@ def canonical_target(value, repo_hint=None):
             return f"{hint}#{int(m.group('num'))}"
         m = _REPO_NUM.match(raw)
         if m:
-            repo, num = m.group("repo").lower(), int(m.group("num"))
+            repo = re.sub(r"(\.git)+$", "", m.group("repo").lower())
+            num = int(m.group("num"))
+            if not repo:
+                raise ValueError("invalid target")
             # A literal repo named pr/issue is indistinguishable from the
-            # PR/Issue shorthand unless the hint names it explicitly.
-            if repo in ("pr", "issue") and m.group("owner") is None and hint != repo:
-                if hint is None:
-                    raise ValueError("target needs a repo")
-                return f"{hint}#{num}"
-        elif _SLUG.match(raw):
+            # PR/Issue shorthand unless the hint names it explicitly; with
+            # an owner the canonical form keeps it (idempotent).
+            if repo in ("pr", "issue"):
+                if m.group("owner"):
+                    repo = f"{m.group('owner').lower()}/{repo}"
+                elif hint != repo:
+                    if hint is None:
+                        raise ValueError("target needs a repo")
+                    return f"{hint}#{num}"
+        elif _SLUG.match(raw) and any(c.isalpha() for c in raw):
             if hint is not None:
                 raise ValueError("repo hint with non-repo target")
             return raw.lower().replace("_", "-")
@@ -166,7 +184,7 @@ def lock_key(target, action, scope="", repo_hint=None):
 
 
 def valid_attempt_id(value):
-    return isinstance(value, str) and bool(_ATTEMPT.match(value))
+    return isinstance(value, str) and bool(_ATTEMPT.fullmatch(value))
 
 
 def valid_fencing(value):
