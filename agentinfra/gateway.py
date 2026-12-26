@@ -28,6 +28,7 @@ DEFAULT_MAX_AGE_CAP = 7 * 86400
 
 # External signal API: stricter than the internal one (2048 B, 30 s, 30/min).
 SIGNAL_MAX_BODY = 1024
+LOCK_MAX_BODY = 8192  # target/scope/attempt_id must fit heartbeat+release too
 SIGNAL_MAX_WAIT = 10
 SIGNAL_MAX_LIMIT = 100
 SIGNAL_QUERY = ("after", "wait", "limit", "topic")
@@ -569,7 +570,7 @@ class Handler(BaseHTTPRequestHandler):
             data = json.dumps(body, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
         except (ValueError, UnicodeEncodeError, RecursionError):
             return 400, {"error": "invalid_request"}
-        if len(data) > SIGNAL_MAX_BODY:
+        if len(data) > LOCK_MAX_BODY:
             return 413, {"error": "too_large"}
         if op == "acquire" and not self.server.lock_rates.permit(name):
             return 429, {"error": "rate_limited"}
@@ -584,7 +585,7 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", ""))
         except ValueError:
             return self.respond(400, {"error": "invalid_request"}, name, "locks")
-        if size > SIGNAL_MAX_BODY:
+        if size > LOCK_MAX_BODY:
             return self.respond(413, {"error": "too_large"}, name, "locks")
         if size < 1:
             return self.respond(400, {"error": "invalid_request"}, name, "locks")

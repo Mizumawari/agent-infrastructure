@@ -53,13 +53,14 @@ def canonical_target(value, repo_hint=None):
     number without a repo stays distinct rather than guessing.
     """
     raw = _clean(value, "target").replace("＃", "#")
-    m = _REPO_NUM.match(raw)
-    if m:
-        return f"{m.group('repo').lower()}#{int(m.group('num'))}"
+    # PR/Issue forms first: "PR#85" must not parse as repo "pr" (Codex counterexample).
     m = _PR_NUM.match(raw) or _HASH_NUM.match(raw)
     if m:
         repo = (repo_hint or "").strip().lower()
         return f"{repo}#{int(m.group('num'))}" if repo else f"#{int(m.group('num'))}"
+    m = _REPO_NUM.match(raw)
+    if m:
+        return f"{m.group('repo').lower()}#{int(m.group('num'))}"
     return raw.lower()
 
 
