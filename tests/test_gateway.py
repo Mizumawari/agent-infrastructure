@@ -730,6 +730,7 @@ class LockGatewayG5G6(unittest.TestCase):
         self.assertEqual(expected, ("bot-workspace#85", "verify", ""))
         good = {"held": True, "target": "bot-workspace#85", "action": "verify", "scope": "",
                 "holder": "ext:hello", "worker": "ext:hello", "fencing": 1, "state": "held",
+                "wait_state": "running",
                 "acquired_at": 1.0, "heartbeat_at": 1.0, "expires_at": 2.0,
                 "acquired": True, "attempt_id": "a" * 32}
         ok = Handler._lock_response_ok
