@@ -640,7 +640,7 @@ class Handler(BaseHTTPRequestHandler):
         if op == "events":
             events = out.get("events")
             after = body.get("after", 0)
-            if not isinstance(events, list) or len(events) > body.get("limit", 100) \
+            if not isinstance(events, list) or len(events) > body.get("limit", 200) \
                     or not all(isinstance(e, dict) for e in events):
                 return False
             seqs = [e.get("seq") for e in events]
@@ -655,6 +655,7 @@ class Handler(BaseHTTPRequestHandler):
                             and isinstance(e.get("event"), str)
                             and isinstance(e.get("actor"), str)
                             and (e.get("fencing") is None or lk.valid_fencing(e.get("fencing")))
+                            and (e.get("detail") is None or isinstance(e.get("detail"), str))
                             for e in events))
         if out.get("held") is False and op == "check":
             if set(out) == {"held"}:
@@ -667,8 +668,10 @@ class Handler(BaseHTTPRequestHandler):
                     and all(cls._finite_number(out.get(k))
                             for k in ("acquired_at", "heartbeat_at", "expires_at"))
                     and out["acquired_at"] <= out["heartbeat_at"] <= out["expires_at"]
-                    and out.get("stale") is not True
-                    and out.get("forgotten_release_candidate") is not True)
+                    and isinstance(out.get("worker"), str) and bool(out["worker"])
+                    and out.get("wait_state") in ("running", "waiting")
+                    and all(out.get(k) is False for k in
+                            ("stale", "forgotten_release_candidate") if k in out))
         if (out.get("target"), out.get("action"), out.get("scope")) != expected:
             return False
         if not isinstance(out.get("holder"), str) or not out["holder"]:
@@ -705,6 +708,11 @@ class Handler(BaseHTTPRequestHandler):
                     out["acquired_at"] != out["heartbeat_at"]
                     or abs((out["expires_at"] - out["heartbeat_at"])
                            - body.get("ttl_s", 10800)) > 1):
+                return False
+            if out["acquired"] and "duplicate" in out and (
+                    out["heartbeat_at"] - out["acquired_at"] > 301
+                    or out["expires_at"] - out["heartbeat_at"]
+                    < body.get("ttl_s", 10800) - 301):
                 return False
             if out["acquired"]:
                 return (out["holder"] == seat and lk.valid_attempt_id(out.get("attempt_id"))
