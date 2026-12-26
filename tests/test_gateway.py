@@ -731,7 +731,7 @@ class LockGatewayG5G6(unittest.TestCase):
         good = {"held": True, "target": "bot-workspace#85", "action": "verify", "scope": "",
                 "holder": "ext:hello", "worker": "ext:hello", "fencing": 1, "state": "held",
                 "wait_state": "running",
-                "acquired_at": 1.0, "heartbeat_at": 1.0, "expires_at": 2.0,
+                "acquired_at": 1.0, "heartbeat_at": 1.0, "expires_at": 10801.0,
                 "acquired": True, "attempt_id": "a" * 32}
         ok = Handler._lock_response_ok
         self.assertTrue(ok("acquire", body, expected, "ext:hello", good))
@@ -769,6 +769,16 @@ class LockGatewayG5G6(unittest.TestCase):
         self.assertFalse(ok("heartbeat", hb, expected, "ext:hello", good))
         self.assertFalse(ok("acquire", body, expected, "ext:hello",
                             dict(good, wait_state="waiting")))
+        self.assertFalse(ok("acquire", dict(body, ttl_s=10), expected, "ext:hello",
+                            dict(good, acquired_at=1000.0, heartbeat_at=2000.0,
+                                 expires_at=2010.0)))
+        self.assertFalse(ok("acquire", dict(body, ttl_s=10), expected, "ext:hello",
+                            dict(good, acquired_at=1000.0, heartbeat_at=1000.0,
+                                 expires_at=1001.0)))
+        self.assertFalse(ok("events", dict(body, after=42), expected, "ext:hello",
+                            {"events": [], "next_after": 0}))
+        self.assertFalse(ok("check", body, expected, "ext:hello",
+                            dict(good, stale=False, forgotten_release_candidate=True)))
         rejected = dict(good, acquired=False, holder="ext:dot")
         del rejected["attempt_id"]
         # Holder TTL may exceed the contender's requested TTL on rejection.

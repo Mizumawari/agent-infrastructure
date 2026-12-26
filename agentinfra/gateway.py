@@ -639,8 +639,12 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if op == "events":
             events = out.get("events")
+            after = body.get("after", 0)
             return (isinstance(events, list) and type(out.get("next_after")) is int
-                    and 0 <= out["next_after"] <= 2**62
+                    and after <= out["next_after"] <= 2**62
+                    and (out["next_after"] == (events[-1].get("seq") if events else after))
+                    and all(type(e.get("seq")) is int and e["seq"] > after for e in events)
+                    and [e.get("seq") for e in events] == sorted(e.get("seq") for e in events)
                     and all(isinstance(e, dict) and "attempt_id" not in e
                             and set(e) <= {"seq", "at", "event", "actor", "fencing", "detail"}
                             and type(e.get("seq")) is int and 0 <= e["seq"] <= 2**62
@@ -692,6 +696,11 @@ class Handler(BaseHTTPRequestHandler):
             if out["acquired"] and "duplicate" not in out \
                     and out["wait_state"] != "running":
                 return False
+            if out["acquired"] and "duplicate" not in out and (
+                    out["acquired_at"] != out["heartbeat_at"]
+                    or abs((out["expires_at"] - out["heartbeat_at"])
+                           - body.get("ttl_s", 10800)) > 1):
+                return False
             if out["acquired"]:
                 return (out["holder"] == seat and lk.valid_attempt_id(out.get("attempt_id"))
                         and out["worker"] == (lk._clean(body["worker"], "worker", 100) if body.get("worker") else seat))
@@ -711,7 +720,9 @@ class Handler(BaseHTTPRequestHandler):
             return (out.get("held") is True and out.get("state") == "held"
                     and "attempt_id" not in out
                     and all(type(out.get(k)) is bool for k in
-                            ("stale", "forgotten_release_candidate") if k in out))
+                            ("stale", "forgotten_release_candidate") if k in out)
+                    and not (out.get("forgotten_release_candidate")
+                             and not out.get("stale")))
         return False
 
     def _lock_post(self, cfg, name, op, body):
