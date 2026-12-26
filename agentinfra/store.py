@@ -215,7 +215,12 @@ class Store:
                 SELECT event_id,content,seq,publisher,expires_at FROM signals""")
             cols = {r["name"] for r in db.execute("PRAGMA table_info(work_locks)")}
             if "grace" not in cols:
-                db.execute("ALTER TABLE work_locks ADD COLUMN grace REAL NOT NULL DEFAULT 3600")
+                # Legacy rows never stored grace: fail closed with max grace
+                # rather than letting a contender reclaim early.
+                db.execute("ALTER TABLE work_locks ADD COLUMN grace REAL NOT NULL DEFAULT 604800")
+            db.execute("""INSERT OR IGNORE INTO work_lock_requests(request_id,holder,key,attempt_id,fencing,created)
+                SELECT request_id,holder,key,attempt_id,fencing,acquired_at FROM work_locks
+                WHERE request_id IS NOT NULL""")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_expiry ON jobs(status,expires)")
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.execute("COMMIT")
