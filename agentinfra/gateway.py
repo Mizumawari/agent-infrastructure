@@ -93,15 +93,34 @@ def load_clients(path):
     return data
 
 
-def authenticate(clients, header):
-    if not header.startswith("Bearer ") or not 32 <= len(header[7:]) <= 256:
+def _authenticate_token(clients, token):
+    if not isinstance(token, str) or not 32 <= len(token) <= 256:
         return None
-    digest = hashlib.sha256(header[7:].encode()).hexdigest()
+    digest = hashlib.sha256(token.encode()).hexdigest()
     result = None
     for name, cfg in clients.items():
         if hmac.compare_digest(digest, cfg["sha256"]):
             result = name
     return result
+
+
+def authenticate(clients, header):
+    if not header.startswith("Bearer "):
+        return None
+    return _authenticate_token(clients, header[7:])
+
+
+def authenticate_headers(clients, headers):
+    """Bearer is canonical; X-API-Key is accepted for MCP clients that label
+    the credential an API key and send it under that header instead."""
+    name = authenticate(clients, headers.get("Authorization", ""))
+    if name:
+        return name
+    for header in ("X-API-Key", "Api-Key"):
+        name = _authenticate_token(clients, headers.get(header, ""))
+        if name:
+            return name
+    return None
 
 
 def own_consumer(raw, seat):
@@ -303,6 +322,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if code == 401:
+            self.send_header("WWW-Authenticate", 'Bearer realm="agent-gateway"')
         if self.close_connection:
             self.send_header("Connection", "close")
         self.send_header("Content-Length", str(len(raw)))
@@ -354,9 +375,17 @@ class Handler(BaseHTTPRequestHandler):
         # One snapshot per request: a SIGHUP reload swaps server.clients atomically,
         # so authentication and authorization must both use the same map.
         clients = self.server.clients
-        name = authenticate(clients, self.headers.get("Authorization", ""))
+        name = authenticate_headers(clients, self.headers)
         if not name:
             self.close_connection = True
+            if self.path.split("?", 1)[0] == "/mcp":
+                # Header presence/shape only, never values: distinguishes a client
+                # that sent no key from one using an unexpected credential header.
+                print(json.dumps({"mcp_auth_failed": True, "method": self.command,
+                                  "authorization": bool(self.headers.get("Authorization")),
+                                  "x_api_key": bool(self.headers.get("X-API-Key") or self.headers.get("Api-Key")),
+                                  "content_type": self.headers.get("Content-Type", "").split(";", 1)[0],
+                                  "protocol": self.headers.get("MCP-Protocol-Version")}), flush=True)
             if not self.server.unauth.permit("-"):
                 self.respond(429, {"error": "rate_limited"})
             else:

@@ -13,7 +13,7 @@ import urllib.request
 from contextlib import closing
 from pathlib import Path
 
-from agentinfra.gateway import (FLAG_RPM, MAX_BYTES, Gateway, Handler, access_claims, authenticate, load_clients, main, read_export,
+from agentinfra.gateway import (FLAG_RPM, MAX_BYTES, Gateway, Handler, access_claims, authenticate, authenticate_headers, load_clients, main, read_export,
                                 signal_query)
 from agentinfra.server import Server
 from agentinfra.store import Principal, Store
@@ -37,6 +37,9 @@ class Unit(unittest.TestCase):
         clients = {"dot": {"sha256": hashlib.sha256(TOKEN.encode()).hexdigest(), "exports": ["status"]}}
         self.assertEqual(authenticate(clients, "Bearer " + TOKEN), "dot")
         self.assertIsNone(authenticate(clients, "Bearer " + "y" * 40))
+        self.assertEqual(authenticate_headers(clients, {"X-API-Key": TOKEN}), "dot")
+        self.assertEqual(authenticate_headers(clients, {"Api-Key": TOKEN}), "dot")
+        self.assertIsNone(authenticate_headers(clients, {"X-API-Key": "y" * 40}))
 
     def test_exports(self):
         with tempfile.TemporaryDirectory() as d:
@@ -581,6 +584,11 @@ class SignalsHTTP(unittest.TestCase):
         # MCP is opt-in per client even when the same bearer can use REST signals.
         self.assertEqual(self.mcp("dot")[0], 403)
         self.assertEqual(self.mcp(None)[0], 401)
+        code, out = self.call(self.base, "/mcp", None,
+                              {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                              {"Content-Type": "application/json", "Accept": "application/json",
+                               "X-API-Key": self.tokens["hello"]})
+        self.assertEqual(code, 200, out)
         self.assertEqual(self.call(self.base, "/mcp", self.tokens["hello"], method="GET")[0], 405)
         self.assertEqual(self.call(self.base, "/mcp", self.tokens["hello"], b"{}", method="DELETE")[0], 405)
 
