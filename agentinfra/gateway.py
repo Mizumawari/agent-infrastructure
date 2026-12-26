@@ -699,7 +699,7 @@ class Handler(BaseHTTPRequestHandler):
                                            and "request_id" in body):
                 return False
             if out["acquired"] and abs((out["expires_at"] - out["heartbeat_at"])
-                                       - body.get("ttl_s", 10800)) > 1:
+                                       - body.get("ttl_s", 10800)) > 1e-6:
                 return False
             if out["acquired"] and "duplicate" not in out and (
                     out["wait_state"] != "running"
