@@ -668,6 +668,9 @@ class Handler(BaseHTTPRequestHandler):
             return (out.get("state") == "free" and "attempt_id" not in out
                     and (out.get("target"), out.get("action"), out.get("scope")) == expected
                     and isinstance(out.get("holder"), str) and bool(out["holder"].strip())
+                    and out["holder"] == out["holder"].strip()
+                    and out["acquired_at"] <= (time.time() if now is None else now) + 5
+                    and out["heartbeat_at"] <= (time.time() if now is None else now) + 5
                     and lk.valid_fencing(out.get("fencing"))
                     and all(cls._finite_number(out.get(k))
                             for k in ("acquired_at", "heartbeat_at", "expires_at"))
@@ -759,7 +762,9 @@ class Handler(BaseHTTPRequestHandler):
                     and (abs(moment - out["expires_at"]) <= 5
                          or out["stale"] is (moment > out["expires_at"]))
                     and not (out["forgotten_release_candidate"]
-                             and moment <= out["expires_at"] + lk.GRACE_S))
+                             and moment <= out["expires_at"] + lk.GRACE_S)
+                    and out["acquired_at"] <= moment + 5
+                    and out["heartbeat_at"] <= moment + 5)
         return False
 
     def _lock_post(self, cfg, name, op, body):
