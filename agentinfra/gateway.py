@@ -655,8 +655,9 @@ class Handler(BaseHTTPRequestHandler):
                     and all("attempt_id" not in e
                             and set(e) <= {"seq", "at", "event", "actor", "fencing", "detail"}
                             and cls._finite_number(e.get("at"))
-                            and isinstance(e.get("event"), str)
-                            and isinstance(e.get("actor"), str)
+                            and {"seq", "at", "event", "actor", "fencing", "detail"} <= set(e)
+                            and isinstance(e.get("event"), str) and bool(e["event"])
+                            and isinstance(e.get("actor"), str) and bool(e["actor"])
                             and (e.get("fencing") is None or lk.valid_fencing(e.get("fencing")))
                             and (e.get("detail") is None or isinstance(e.get("detail"), str))
                             for e in events))
@@ -674,6 +675,10 @@ class Handler(BaseHTTPRequestHandler):
                     and float(out["expires_at"] - out["heartbeat_at"]).is_integer()
                     and 10 <= out["expires_at"] - out["heartbeat_at"] <= 7 * 86400
                     and isinstance(out.get("worker"), str) and bool(out["worker"])
+                    and len(out["worker"]) <= 100
+                    and out["worker"] == out["worker"].strip()
+                    and (out["worker"] == out["holder"]
+                         or out["worker"] in lk.ISSUER_MEDIATED)
                     and out.get("wait_state") in ("running", "waiting")
                     and all(out.get(k) is False for k in
                             ("stale", "forgotten_release_candidate") if k in out))
@@ -704,6 +709,9 @@ class Handler(BaseHTTPRequestHandler):
             moment = time.time() if now is None else now
             if out["expires_at"] <= moment or out["heartbeat_at"] > moment + 5 \
                     or out["acquired_at"] > moment + 5:
+                return False
+            if op == "acquire" and "duplicate" in out \
+                    and moment - out["acquired_at"] > 300:
                 return False
         if out.get("wait_state") not in ("running", "waiting"):
             return False

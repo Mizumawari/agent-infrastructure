@@ -779,7 +779,8 @@ class LockGatewayG5G6(unittest.TestCase):
                             {"events": [], "next_after": 0}))
         self.assertFalse(ok("check", body, expected, "ext:hello",
                             dict(good, stale=False, forgotten_release_candidate=True)))
-        ev = {"seq": 1, "at": 1.0, "event": "acquired", "actor": "ext:hello", "fencing": 1}
+        ev = {"seq": 1, "at": 1.0, "event": "acquired", "actor": "ext:hello",
+              "fencing": 1, "detail": None}
         self.assertFalse(ok("events", body, expected, "ext:hello",
                             {"events": [None], "next_after": 1}))
         self.assertFalse(ok("events", body, expected, "ext:hello",
@@ -842,6 +843,18 @@ class LockGatewayG5G6(unittest.TestCase):
             Handler._lock_expected("events", dict(body, limit=0))
         with self.assertRaises(ValueError):
             Handler._lock_expected("acquire", dict(body, worker="ext:dot"), "ext:hello")
+        self.assertFalse(Handler._lock_response_ok(
+            "acquire", dict(body, ttl_s=1000, request_id="r1"), expected, "ext:hello",
+            dict(good, duplicate=True, acquired_at=1000.0, heartbeat_at=1000.0,
+                 expires_at=2000.0), now=1900.0))
+        for bad_worker in ("ext:dot", "   ", "x" * 101):
+            self.assertFalse(ok("check", body, expected, "ext:hello",
+                                dict(free, worker=bad_worker)))
+        for bad_ev in (dict(ev, event=""), dict(ev, actor=""),
+                       {k: v for k, v in ev.items() if k != "fencing"},
+                       {k: v for k, v in ev.items() if k != "detail"}):
+            self.assertFalse(ok("events", body, expected, "ext:hello",
+                                {"events": [bad_ev], "next_after": 1}))
         rejected = dict(good, acquired=False, holder="ext:dot", worker="ext:dot")
         del rejected["attempt_id"]
         # Holder TTL may exceed the contender's requested TTL on rejection.
