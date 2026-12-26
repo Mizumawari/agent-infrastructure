@@ -814,6 +814,12 @@ class LockGatewayG5G6(unittest.TestCase):
                                 expected, "ext:hello",
                                 dict(good, duplicate=True, acquired_at=1000.0,
                                      heartbeat_at=1000.0, expires_at=1000.0 + span)))
+        self.assertFalse(ok("heartbeat", hb2, expected, "ext:hello",
+                            dict(good, expires_at=good["heartbeat_at"] + 604801)))
+        self.assertFalse(ok("acquire", dict(body, ttl_s=10, request_id="r1"),
+                            expected, "ext:hello",
+                            dict(good, duplicate=True, acquired_at=1000.0,
+                                 heartbeat_at=1301.0, expires_at=1311.0)))
         rejected = dict(good, acquired=False, holder="ext:dot")
         del rejected["attempt_id"]
         # Holder TTL may exceed the contender's requested TTL on rejection.

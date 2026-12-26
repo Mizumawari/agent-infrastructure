@@ -706,7 +706,7 @@ class Handler(BaseHTTPRequestHandler):
                     or out["acquired_at"] != out["heartbeat_at"]):
                 return False
             if out["acquired"] and "duplicate" in out \
-                    and out["heartbeat_at"] - out["acquired_at"] > 301:
+                    and out["heartbeat_at"] - out["acquired_at"] > 300:
                 return False
             if out["acquired"]:
                 return (out["holder"] == seat and lk.valid_attempt_id(out.get("attempt_id"))
@@ -718,7 +718,7 @@ class Handler(BaseHTTPRequestHandler):
                     and out.get("attempt_id") == body["attempt_id"]
                     and out["fencing"] == body["fencing"]
                     and out["wait_state"] == body.get("state", "running")
-                    and 10 <= out["expires_at"] - out["heartbeat_at"] <= 7 * 86400 + 1)
+                    and 10 <= out["expires_at"] - out["heartbeat_at"] <= 7 * 86400)
         if op == "release":
             return (out.get("released") is True and out.get("held") is False
                     and out.get("state") == "free" and out["holder"] == seat
