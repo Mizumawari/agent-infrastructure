@@ -752,6 +752,11 @@ class LockGatewayG5G6(unittest.TestCase):
         del free["attempt_id"], free["acquired"]
         self.assertTrue(ok("check", body, expected, "ext:hello", free))
         self.assertTrue(ok("check", body, expected, "ext:hello", {"held": False}))
+        self.assertFalse(ok("acquire", body, expected, "ext:hello",
+                            dict(good, acquired_at=1000.0, heartbeat_at=1010.0,
+                                 expires_at=1010.0)))
+        self.assertTrue(ok("acquire", dict(body, worker=" Codex "), expected, "ext:hello",
+                           dict(good, worker="Codex")))
         rejected = dict(good, acquired=False, holder="ext:dot")
         del rejected["attempt_id"]
         self.assertTrue(ok("acquire", body, expected, "ext:hello", rejected))

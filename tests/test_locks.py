@@ -316,3 +316,11 @@ class CodexRound2Counterexamples(unittest.TestCase):
             with self.assertRaises(ValueError):
                 lk.canonical_target(bad)
         self.assertFalse(lk.valid_attempt_id("a" * 32 + "\n"))
+
+
+class CodexRound3Counterexamples(unittest.TestCase):
+    def test_reserved_repo_hint_and_length_idempotent(self):
+        for args in (("#1", "pr"), ("pr#1", "pr"), ("x" * 199 + "#1", None)):
+            with self.assertRaises(ValueError, msg=str(args)):
+                lk.canonical_target(*args)
+        self.assertEqual(lk.canonical_target("org/pr#1"), "org/pr#1")

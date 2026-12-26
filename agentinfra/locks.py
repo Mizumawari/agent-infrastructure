@@ -95,6 +95,13 @@ def _repo_name(value):
     return f"{owner}/{repo}" if owner and repo in ("pr", "issue") else repo
 
 
+def _bounded_target(value):
+    # Canonical form must re-parse: keep it inside the input limit.
+    if len(value) > 200:
+        raise ValueError("invalid target")
+    return value
+
+
 def canonical_target(value, repo_hint=None):
     """One spelling per target; unrecognised shapes are rejected (G3).
 
@@ -119,9 +126,9 @@ def canonical_target(value, repo_hint=None):
     else:
         m = _PR_NUM.match(raw) or _HASH_NUM.match(raw)
         if m:
-            if hint is None:
+            if hint is None or hint in ("pr", "issue"):
                 raise ValueError("target needs a repo")
-            return f"{hint}#{int(m.group('num'))}"
+            return _bounded_target(f"{hint}#{int(m.group('num'))}")
         m = _REPO_NUM.match(raw)
         if m:
             repo = re.sub(r"(\.git)+$", "", m.group("repo").lower())
@@ -135,9 +142,11 @@ def canonical_target(value, repo_hint=None):
                 if m.group("owner"):
                     repo = f"{m.group('owner').lower()}/{repo}"
                 elif hint != repo:
-                    if hint is None:
+                    if hint is None or hint in ("pr", "issue"):
                         raise ValueError("target needs a repo")
-                    return f"{hint}#{num}"
+                    return _bounded_target(f"{hint}#{num}")
+                else:
+                    raise ValueError("reserved repo name needs an owner")
         elif _SLUG.match(raw) and any(c.isalpha() for c in raw):
             if hint is not None:
                 raise ValueError("repo hint with non-repo target")
@@ -146,7 +155,7 @@ def canonical_target(value, repo_hint=None):
             raise ValueError("invalid target")
     if hint is not None and hint != repo:
         raise ValueError("repo hint disagrees with target")
-    return f"{repo}#{num}"
+    return _bounded_target(f"{repo}#{num}")
 
 
 def canonical_action(value):

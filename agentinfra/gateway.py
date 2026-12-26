@@ -597,8 +597,8 @@ class Handler(BaseHTTPRequestHandler):
                     isinstance(body["request_id"], str)
                     and re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", body["request_id"])):
                 raise ValueError("request_id")
-            if "worker" in body and not isinstance(body["worker"], str):
-                raise ValueError("worker")
+            if "worker" in body:
+                lk._clean(body["worker"], "worker", 100)
         if op in ("heartbeat", "release"):
             if not lk.valid_attempt_id(body.get("attempt_id")) \
                     or not lk.valid_fencing(body.get("fencing")):
@@ -654,6 +654,8 @@ class Handler(BaseHTTPRequestHandler):
         if not out["acquired_at"] <= out["heartbeat_at"] <= out["expires_at"] \
                 or out["acquired_at"] >= out["expires_at"]:
             return False
+        if op in ("acquire", "heartbeat") and out["heartbeat_at"] >= out["expires_at"]:
+            return False
         if not isinstance(out.get("worker"), str) or not out["worker"]:
             return False
         if op == "acquire":
@@ -664,7 +666,7 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             if out["acquired"]:
                 return (out["holder"] == seat and lk.valid_attempt_id(out.get("attempt_id"))
-                        and out["worker"] == (body.get("worker") or seat))
+                        and out["worker"] == (lk._clean(body["worker"], "worker", 100) if body.get("worker") else seat))
             return "attempt_id" not in out
         if op == "heartbeat":
             return (out.get("acquired") is True and out.get("held") is True
