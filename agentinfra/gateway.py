@@ -8,6 +8,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import signal
@@ -20,6 +21,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit
+
+from . import locks as lk
 
 MAX_BYTES = 2 * 1024 * 1024
 NAME = re.compile(r"[a-z][a-z0-9-]{0,63}")
@@ -67,7 +70,7 @@ def _no_constants(x):
     raise ValueError("nonfinite")
 
 
-def load_clients(path):
+def load_clients(path, lock_direct_seats=()):
     data = json.loads(Path(path).read_text())
     if not isinstance(data, dict) or not 1 <= len(data) <= 64:
         raise ValueError("invalid clients")
@@ -91,6 +94,10 @@ def load_clients(path):
             raise ValueError("invalid mcp permission")
         if type(cfg.get("locks", False)) is not bool:
             raise ValueError("invalid locks permission")
+        if cfg.get("locks") and SIGNAL_SEAT + name not in set(lock_direct_seats):
+            # clients.json opt-in without a direct-seat registry entry is a
+            # startup error, never a silent grant (audit G5).
+            raise ValueError("locks client is not in the direct-seat registry")
         if not set(cfg) <= {"sha256", "exports", "signals", "jev", "mcp", "locks"}:
             raise ValueError("unknown client field")
         seen.add(digest)
@@ -252,7 +259,7 @@ class Gateway(ThreadingHTTPServer):
                  access_aud=None, require_access=False, max_concurrency=8, unauth_rpm=60,
                  max_age_cap=DEFAULT_MAX_AGE_CAP, internal_url=None, proxy_token=None, signal_rpm=SIGNAL_RPM,
                  jev_url=None, jev_token=None, jev_rpm=JEV_RPM, flag_seats=(), flag_rpm=FLAG_RPM,
-                 clock=time.monotonic):
+                 clock=time.monotonic, lock_direct_seats=()):
         super().__init__(address, Handler)
         # JEV shadow evaluation is forwarded with a gateway act-as token held only in memory.
         self.jev_url = jev_url.rstrip("/") if jev_url and jev_token else None
@@ -263,6 +270,7 @@ class Gateway(ThreadingHTTPServer):
         self.proxy_token = proxy_token
         self.signal_rates = RateLimiter(signal_rpm, clock)
         self.lock_rates = RateLimiter(60, clock)
+        self.lock_direct_seats = frozenset(lock_direct_seats)
         self.flag_seats = frozenset(flag_seats)
         self.flag_rates = RateLimiter(flag_rpm, clock)
         self.flag_cache = {}    # seat -> (monotonic expiry, seq)
@@ -303,7 +311,7 @@ class Gateway(ThreadingHTTPServer):
 
     def reload_clients(self):
         if self.clients_path:
-            self.clients = load_clients(self.clients_path)
+            self.clients = load_clients(self.clients_path, self.lock_direct_seats)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -559,14 +567,117 @@ class Handler(BaseHTTPRequestHandler):
         return self._upstream("POST", "/ack" if ack else "", None, data, name,
                               self._signal_scopes(cfg, ack), 5)
 
+    # -- work locks: request validation + upstream response validation (G6) --
+    _LOCK_FIELDS = {
+        "acquire": {"target", "action", "scope", "repo", "worker", "ttl_s", "request_id"},
+        "heartbeat": {"target", "action", "scope", "repo", "attempt_id", "fencing", "state"},
+        "release": {"target", "action", "scope", "repo", "attempt_id", "fencing"},
+        "check": {"target", "action", "scope", "repo"},
+        "events": {"target", "action", "scope", "repo", "after", "limit"},
+    }
+
+    @classmethod
+    def _lock_expected(cls, op, body):
+        """Canonical (target, action, scope) the upstream must echo back.
+
+        Raises ValueError for any malformed request, so a bad key shape is
+        refused here (400) and never reaches upstream as a second key.
+        """
+        if not isinstance(body, dict) or not set(body) <= cls._LOCK_FIELDS[op] \
+                or "target" not in body or "action" not in body:
+            raise ValueError("lock fields")
+        expected = (lk.canonical_target(body["target"], body.get("repo")),
+                    lk.canonical_action(body["action"]),
+                    lk.canonical_scope(body.get("scope", "")))
+        if op == "acquire":
+            if "ttl_s" in body and (type(body["ttl_s"]) is not int
+                                    or not 10 <= body["ttl_s"] <= 7 * 86400):
+                raise ValueError("ttl_s")
+            if "request_id" in body and not (
+                    isinstance(body["request_id"], str)
+                    and re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", body["request_id"])):
+                raise ValueError("request_id")
+            if "worker" in body and not isinstance(body["worker"], str):
+                raise ValueError("worker")
+        if op in ("heartbeat", "release"):
+            if not lk.valid_attempt_id(body.get("attempt_id")) \
+                    or not lk.valid_fencing(body.get("fencing")):
+                raise ValueError("attempt_id or fencing")
+        if op == "heartbeat" and body.get("state", "running") not in ("running", "waiting"):
+            raise ValueError("state")
+        if op == "events":
+            for key, hi in (("after", 2**62), ("limit", 1000)):
+                if key in body and (type(body[key]) is not int or not 0 <= body[key] <= hi):
+                    raise ValueError(key)
+        return expected
+
+    @staticmethod
+    def _lock_response_ok(op, body, expected, seat, out):
+        """Fail-closed shape check for upstream lock responses (G6).
+
+        A success the seat may act on must name this seat as holder (when
+        it grants anything), echo the canonical key, and carry a well-typed
+        attempt_id/fencing. Anything else is locks_unavailable upstream.
+        """
+        if not isinstance(out, dict):
+            return False
+        if op == "events":
+            events = out.get("events")
+            return (isinstance(events, list) and type(out.get("next_after")) is int
+                    and all(isinstance(e, dict) and "attempt_id" not in e
+                            and type(e.get("seq")) is int
+                            and isinstance(e.get("event"), str)
+                            and isinstance(e.get("actor"), str)
+                            and (e.get("fencing") is None or lk.valid_fencing(e.get("fencing")))
+                            for e in events))
+        if out.get("held") is False and op == "check":
+            return set(out) == {"held"}
+        if (out.get("target"), out.get("action"), out.get("scope")) != expected:
+            return False
+        if not isinstance(out.get("holder"), str) or not out["holder"]:
+            return False
+        if not lk.valid_fencing(out.get("fencing")):
+            return False
+        for key in ("acquired_at", "heartbeat_at", "expires_at"):
+            value = out.get(key)
+            if type(value) not in (int, float) or not math.isfinite(value):
+                return False
+        if op == "acquire":
+            if type(out.get("acquired")) is not bool or out.get("held") is not True \
+                    or out.get("state") != "held":
+                return False
+            if "duplicate" in out and type(out["duplicate"]) is not bool:
+                return False
+            if out["acquired"]:
+                return (out["holder"] == seat and lk.valid_attempt_id(out.get("attempt_id"))
+                        and isinstance(out.get("worker"), str))
+            return "attempt_id" not in out
+        if op == "heartbeat":
+            return (out.get("acquired") is True and out.get("held") is True
+                    and out.get("state") == "held" and out["holder"] == seat
+                    and out.get("attempt_id") == body["attempt_id"]
+                    and out["fencing"] == body["fencing"])
+        if op == "release":
+            return (out.get("released") is True and out.get("held") is False
+                    and out.get("state") == "free" and out["holder"] == seat
+                    and "attempt_id" not in out and out["fencing"] == body["fencing"])
+        if op == "check":
+            return (out.get("held") is True and out.get("state") == "held"
+                    and "attempt_id" not in out
+                    and all(type(out.get(k)) is bool for k in
+                            ("stale", "forgotten_release_candidate") if k in out))
+        return False
+
     def _lock_post(self, cfg, name, op, body):
-        if cfg.get("locks") is not True:
+        seat = SIGNAL_SEAT + name
+        if cfg.get("locks") is not True or seat not in self.server.lock_direct_seats:
             return 403, {"error": "forbidden"}
         if not self.server.internal_url:
             return 503, {"error": "locks_unavailable"}
-        if op not in ("acquire", "heartbeat", "release", "check", "events"):
+        if op not in self._LOCK_FIELDS:
             return 404, {"error": "not_found"}
         try:
+            expected = self._lock_expected(op, body)
             data = json.dumps(body, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
         except (ValueError, UnicodeEncodeError, RecursionError):
             return 400, {"error": "invalid_request"}
@@ -574,7 +685,10 @@ class Handler(BaseHTTPRequestHandler):
             return 413, {"error": "too_large"}
         if op == "acquire" and not self.server.lock_rates.permit(name):
             return 429, {"error": "rate_limited"}
-        return self._upstream("POST", "/" + op, None, data, name, "lock", 5, base="/v1/locks")
+        code, out = self._upstream("POST", "/" + op, None, data, name, "lock", 5, base="/v1/locks")
+        if code == 200 and not self._lock_response_ok(op, body, expected, seat, out):
+            return 503, {"error": "locks_unavailable"}
+        return code, out
 
     def _locks(self, cfg, name, op):
         if cfg.get("locks") is not True:
@@ -645,8 +759,7 @@ class Handler(BaseHTTPRequestHandler):
         code, out = self._signal_poll(cfg, name, query)
         return self.respond(code, out, name, "signals")
 
-    @staticmethod
-    def _mcp_tools(cfg):
+    def _mcp_tools(self, cfg, name=None):
         perm = cfg.get("signals", {})
         tools = []
         if perm.get("subscribe"):
@@ -688,7 +801,7 @@ class Handler(BaseHTTPRequestHandler):
                                          "deadline": {"type": "string"}}}}},
                  "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True,
                                  "openWorldHint": False}})
-        if cfg.get("locks"):
+        if cfg.get("locks") and (name is None or SIGNAL_SEAT + name in self.server.lock_direct_seats):
             lock_props = {"target": {"type": "string"}, "action": {"type": "string"},
                           "scope": {"type": "string"}, "repo": {"type": "string"}}
             tools += [
@@ -697,8 +810,8 @@ class Handler(BaseHTTPRequestHandler):
                  "inputSchema": {"type": "object", "additionalProperties": False,
                                  "required": ["target", "action"],
                                  "properties": dict(lock_props, worker={"type": "string"},
-                                                    ttl_s={"type": "integer", "minimum": 10}, request_id={"type": "string"},
-                                                    grace_s={"type": "integer", "minimum": 0})},
+                                                    ttl_s={"type": "integer", "minimum": 10},
+                                                    request_id={"type": "string"})},
                  "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False,
                                  "openWorldHint": False}},
                 {"name": "lock_heartbeat", "title": "Heartbeat work lock",
@@ -774,7 +887,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("signal fields")
             return self._signal_post(cfg, name, body)
         if tool in ("lock_acquire", "lock_heartbeat", "lock_release", "lock_check"):
-            allowed = {"target", "action", "scope", "repo", "worker", "ttl_s", "grace_s",
+            allowed = {"target", "action", "scope", "repo", "worker", "ttl_s",
                        "attempt_id", "fencing", "state", "request_id"}
             if not set(args) <= allowed:
                 raise ValueError("arguments")
@@ -866,10 +979,10 @@ class Handler(BaseHTTPRequestHandler):
         if method == "ping":
             return self._mcp_result(request_id, {})
         if method == "tools/list":
-            return self._mcp_result(request_id, {"tools": self._mcp_tools(cfg)})
+            return self._mcp_result(request_id, {"tools": self._mcp_tools(cfg, name)})
         if method == "tools/call":
             tool = params.get("name")
-            if not isinstance(tool, str) or tool not in {t["name"] for t in self._mcp_tools(cfg)}:
+            if not isinstance(tool, str) or tool not in {t["name"] for t in self._mcp_tools(cfg, name)}:
                 return self._mcp_error(request_id, -32602, "Unknown tool")
             try:
                 code, out = self._mcp_call(cfg, name, tool, params.get("arguments", {}))
@@ -896,9 +1009,10 @@ class Handler(BaseHTTPRequestHandler):
         except urllib.error.HTTPError as e:
             code, raw = e.code, e.read(UPSTREAM_MAX + 1)
         except (OSError, ValueError):
-            return 503, {"error": "signals_unavailable"}
+            return 503, {"error": "locks_unavailable" if base == "/v1/locks" else "signals_unavailable"}
         try:
-            out = json.loads(raw) if len(raw) <= UPSTREAM_MAX else None
+            out = json.loads(raw, parse_constant=_no_constants,
+                             object_pairs_hook=_unique_pairs) if len(raw) <= UPSTREAM_MAX else None
         except ValueError:
             out = None
         if code == 200 and isinstance(out, dict):
@@ -906,7 +1020,7 @@ class Handler(BaseHTTPRequestHandler):
         if code in (400, 403, 404, 409, 413, 429) and isinstance(out, dict) and isinstance(out.get("error"), str):
             return code, {"error": out["error"][:200]}
         # Upstream 401/5xx or garbage means our own wiring is broken; do not leak its detail.
-        return 503, {"error": "signals_unavailable"}
+        return 503, {"error": "locks_unavailable" if base == "/v1/locks" else "signals_unavailable"}
 
     def _jev(self, cfg, name):
         """Forward one shadow evaluation as seat ext:<client>. Advisory only; nothing is dispatched."""
@@ -988,6 +1102,9 @@ def main(argv=None):
     p.add_argument("--jev-url", help="loopback jev-shadow base (e.g. http://127.0.0.1:8767); enables "
                    f"/v1/jev/evaluate. The act-as token is read from ${JEV_TOKEN_ENV}, never from arguments")
     p.add_argument("--jev-rpm", type=int, default=JEV_RPM, help=f"JEV evaluations per client per minute (<= {JEV_RPM})")
+    p.add_argument("--lock-direct-seat", action="append", default=[],
+                   help="external client name registered for direct work locks "
+                        "(repeatable; clients.json \"locks\": true without this is a startup error)")
     p.add_argument("--flag-seat", action="append", default=[],
                    help="external client name whose latest visible signal seq is exposed unauthenticated "
                         "at GET /v1/flag/<seat> for credential-free wake hooks (repeatable)")
@@ -1005,6 +1122,10 @@ def main(argv=None):
     if len(a.flag_seat) > 8 or len(set(a.flag_seat)) != len(a.flag_seat) or \
             any(not NAME.fullmatch(s) for s in a.flag_seat):
         p.error("invalid --flag-seat")
+    if len(a.lock_direct_seat) > 8 or len(set(a.lock_direct_seat)) != len(a.lock_direct_seat) or \
+            any(not NAME.fullmatch(s) for s in a.lock_direct_seat):
+        p.error("invalid --lock-direct-seat")
+    lock_direct_seats = frozenset(SIGNAL_SEAT + s for s in a.lock_direct_seat)
     if not 1 <= a.max_age <= a.max_age_cap <= 30 * 86400 or not 1 <= a.rpm <= 120 or not 1 <= a.unauth_rpm <= 600:
         p.error("invalid limits")
     modes = set(a.access_mode or [])
@@ -1016,12 +1137,14 @@ def main(argv=None):
     if access_mode == "off" and (a.require_access or a.access_aud is not None):
         p.error("--access-mode off conflicts with --require-access/--access-aud")
     require_access = access_mode == "require" or a.require_access or bool(a.access_aud)
-    server = Gateway(("127.0.0.1", a.port), a.root, load_clients(a.clients), a.max_age, a.rpm, a.clients,
+    server = Gateway(("127.0.0.1", a.port), a.root, load_clients(a.clients, lock_direct_seats),
+                     a.max_age, a.rpm, a.clients,
                      a.access_aud, require_access, a.max_concurrency, a.unauth_rpm, a.max_age_cap,
                      a.internal_url, proxy_token, a.signal_rpm, a.jev_url, jev_token, a.jev_rpm,
-                     flag_seats=a.flag_seat)
+                     flag_seats=a.flag_seat, lock_direct_seats=lock_direct_seats)
     print(json.dumps({"access_mode": "require" if require_access else "off", "port": a.port,
-                      "signals": bool(server.internal_url), "jev": bool(server.jev_url)}), flush=True)
+                      "signals": bool(server.internal_url), "jev": bool(server.jev_url),
+                      "lock_direct_seats": sorted(lock_direct_seats)}), flush=True)
 
     def reload(*_):
         try:

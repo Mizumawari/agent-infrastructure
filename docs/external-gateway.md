@@ -45,13 +45,24 @@ Example client entry (hash only; plaintext stays in the client's secret store):
 ## Work locks (opt-in per client)
 `POST /v1/locks/{acquire,heartbeat,release,check,events}` over the same
 gateway bearer, enabled per client with `"locks": true` in clients.json
-(default none). No SSH key and no internal token: the gateway forwards to
+(default none) **and** a `--lock-direct-seat <client>` registry entry on
+the gateway command line (plus the matching
+`AGENT_INFRA_LOCK_DIRECT_SEATS=ext:<client>` on the internal API);
+`"locks": true` without the registry entry is a startup error, and a
+seat is registered one at a time for its measurement round-trip and
+kept only if it passes. No SSH key and no internal token: the gateway forwards to
 the internal lock API with the proxy token and `X-Infra-Act-As:
 ext:<client>`, scope `lock`, so the holder identity is always the
-authenticated external seat. Body ≤ 1 KiB, acquire ≤ 60/min per client
+authenticated external seat. Body ≤ 8 KiB, acquire ≤ 60/min per client
 (separate from the signal publish budget), upstream failures surface as
 503 `locks_unavailable` without detail, and a client without `locks`
-gets 403 before upstream is called. MCP clients with `"mcp": true` and
+(or without a registry entry) gets 403 before upstream is called. The
+gateway validates upstream lock responses before returning them: holder
+must be the authenticated seat for any grant, the canonical
+target/action/scope must echo the request, and `acquired`/`attempt_id`/
+`fencing` must be well-typed; a malformed or mismatched success is
+503 `locks_unavailable` (fail closed — the seat must not start work on
+a response shape it cannot verify). MCP clients with `"mcp": true` and
 `"locks": true` additionally get `lock_acquire`, `lock_heartbeat`,
 `lock_release`, `lock_check` tools over the same store; `attempt_id` is a
 capability returned only to the acquirer and must never be put in signals,

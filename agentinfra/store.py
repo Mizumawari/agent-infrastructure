@@ -71,14 +71,16 @@ CREATE TABLE IF NOT EXISTS work_locks(
  key TEXT PRIMARY KEY, target TEXT NOT NULL, action TEXT NOT NULL, scope TEXT NOT NULL,
  holder TEXT NOT NULL, worker TEXT, attempt_id TEXT NOT NULL, fencing INTEGER NOT NULL,
  state TEXT NOT NULL, request_id TEXT, acquired_at REAL NOT NULL, heartbeat_at REAL NOT NULL,
- expires_at REAL NOT NULL, ttl REAL NOT NULL, grace REAL NOT NULL DEFAULT 3600);
+ expires_at REAL NOT NULL, ttl REAL NOT NULL, grace REAL NOT NULL DEFAULT 3600,
+ wait_state TEXT NOT NULL DEFAULT 'running');
 CREATE TABLE IF NOT EXISTS work_lock_events(
  seq INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, key TEXT NOT NULL,
  event TEXT NOT NULL, actor TEXT NOT NULL, fencing INTEGER, attempt_id TEXT, detail TEXT);
 CREATE INDEX IF NOT EXISTS work_lock_events_key ON work_lock_events(key,seq);
 CREATE TABLE IF NOT EXISTS work_lock_requests(
  request_id TEXT PRIMARY KEY, holder TEXT NOT NULL, key TEXT NOT NULL,
- attempt_id TEXT NOT NULL, fencing INTEGER NOT NULL, created REAL NOT NULL);
+ attempt_id TEXT NOT NULL, fencing INTEGER NOT NULL, created REAL NOT NULL,
+ worker TEXT, ttl REAL);
 CREATE TABLE IF NOT EXISTS tokens(
  name TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
  kinds TEXT, created REAL NOT NULL, revoked REAL);
@@ -182,8 +184,12 @@ def desired_condition(row, now):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, direct_seats=None):
         self.path = str(path)
+        # Registry of seats allowed to acquire directly (audit G5). The
+        # default is the measured built-in set plus deployment config;
+        # tests pass an explicit synthetic registry.
+        self.direct_seats = lk.direct_seats_from_env() if direct_seats is None else frozenset(direct_seats)
         self.signal_max_depth = sg.MAX_DEPTH
         self.signal_rate = sg.RATE_LIMIT
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
@@ -218,9 +224,24 @@ class Store:
                 # Legacy rows never stored grace: fail closed with max grace
                 # rather than letting a contender reclaim early.
                 db.execute("ALTER TABLE work_locks ADD COLUMN grace REAL NOT NULL DEFAULT 604800")
-            db.execute("""INSERT OR IGNORE INTO work_lock_requests(request_id,holder,key,attempt_id,fencing,created)
-                SELECT request_id,holder,key,attempt_id,fencing,acquired_at FROM work_locks
+            cols = {r["name"] for r in db.execute("PRAGMA table_info(work_locks)")}
+            if "wait_state" not in cols:
+                db.execute("ALTER TABLE work_locks ADD COLUMN wait_state TEXT NOT NULL DEFAULT 'running'")
+            cols = {r["name"] for r in db.execute("PRAGMA table_info(work_lock_requests)")}
+            for col, ddl in (("worker", "TEXT"), ("ttl", "REAL")):
+                if col not in cols:
+                    db.execute(f"ALTER TABLE work_lock_requests ADD COLUMN {col} {ddl}")
+            # Backfill the request binding (G2) from the current lock row
+            # where it still exists; rows without a binding stay NULL and
+            # fail closed as a mismatch on retry.
+            db.execute("""INSERT OR IGNORE INTO work_lock_requests(request_id,holder,key,attempt_id,fencing,created,worker,ttl)
+                SELECT request_id,holder,key,attempt_id,fencing,acquired_at,worker,ttl FROM work_locks
                 WHERE request_id IS NOT NULL""")
+            db.execute("""UPDATE work_lock_requests SET
+                worker=COALESCE(worker,(SELECT worker FROM work_locks
+                    WHERE work_locks.request_id=work_lock_requests.request_id)),
+                ttl=COALESCE(ttl,(SELECT ttl FROM work_locks
+                    WHERE work_locks.request_id=work_lock_requests.request_id))""")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_expiry ON jobs(status,expires)")
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.execute("COMMIT")
@@ -549,6 +570,7 @@ class Store:
         out = {"held": row["state"] == "held", "target": row["target"], "action": row["action"],
                "scope": row["scope"], "holder": row["holder"], "worker": row["worker"],
                "fencing": row["fencing"], "state": row["state"],
+               "wait_state": row["wait_state"] if "wait_state" in row.keys() else "running",
                "acquired_at": row["acquired_at"], "heartbeat_at": row["heartbeat_at"],
                "expires_at": row["expires_at"]}
         if include_attempt:
@@ -556,7 +578,7 @@ class Store:
         return out
 
     def _lock_key(self, b):
-        if not set(b) <= {"target", "action", "scope", "repo", "worker", "ttl_s", "grace_s",
+        if not set(b) <= {"target", "action", "scope", "repo", "worker", "ttl_s",
                           "attempt_id", "fencing", "state", "request_id"}:
             raise ValueError("unknown field")
         target = lk.canonical_target(b["target"], b.get("repo"))
@@ -568,11 +590,13 @@ class Store:
         """Atomic acquire: one BEGIN IMMEDIATE transaction decides the winner.
 
         Reclaim is never TTL-only: the old holder must be past expires_at
-        plus grace with no heartbeat since expiry (M3). Fencing increases
-        monotonically per key and survives release (M1).
+        plus the server-fixed grace (G1, never client input) with no
+        heartbeat since expiry. Fencing increases monotonically per key
+        and survives release (M1). Only registry seats may acquire (G5);
+        there is no admin bypass.
         """
         require(p, "lock")
-        if "admin" not in p.scopes and not lk.direct_eligible(p.name):
+        if not lk.direct_eligible(p.name, self.direct_seats):
             raise Forbidden("seat is not direct-eligible for locks; issuer-mediated only")
         b = obj(b)
         key, target, action, scope = self._lock_key(b)
@@ -581,8 +605,9 @@ class Store:
             worker = lk._clean(worker, "worker", 100)
             if worker != p.name and worker not in lk.ISSUER_MEDIATED:
                 raise ValueError("worker must be the holder or an issuer-mediated seat")
+        worker = worker or p.name
         ttl = bounded(b.get("ttl_s", 10800), 10, 7 * 86400)
-        grace = bounded(b.get("grace_s", 3600), 0, 7 * 86400)
+        grace = lk.GRACE_S
         now = time.time() if now is None else now
         attempt_id = secrets.token_hex(16)
         request_id = b.get("request_id")
@@ -594,17 +619,28 @@ class Store:
                 seen = db.execute("SELECT * FROM work_lock_requests WHERE request_id=?",
                                   (request_id,)).fetchone()
                 if seen:
-                    # Only a live identical attempt may be returned; a delayed
-                    # retry after release/reclaim must not resurrect work, and
-                    # request_id is unique across seats and keys.
-                    if (seen["holder"] == p.name and seen["key"] == key and row
-                            and row["state"] == "held" and row["attempt_id"] == seen["attempt_id"]):
+                    # The request_id is bound to holder+key+worker+ttl (G2):
+                    # any difference is a conflict, never a silent duplicate.
+                    if (seen["holder"] != p.name or seen["key"] != key
+                            or seen["worker"] != worker or seen["ttl"] != ttl):
+                        raise Conflict("request_id unavailable")
+                    live = (row and row["state"] == "held"
+                            and row["attempt_id"] == seen["attempt_id"])
+                    # Duplicate return only inside the short response-loss
+                    # window and before expiry; an expired attempt must not
+                    # be handed back as if still held.
+                    if live and now - seen["created"] <= lk.REQUEST_ID_WINDOW_S \
+                            and now <= row["expires_at"]:
                         return dict(self._lock_view(row, include_attempt=True),
                                     acquired=True, duplicate=True)
-                    raise Conflict("request_id unavailable")
+                    if not live:
+                        # Released or reclaimed: a delayed retry must not
+                        # resurrect the work.
+                        raise Conflict("request_id unavailable")
+                    # Same attempt but outside the window / past expiry:
+                    # fall through to the normal acquire decision below.
             if row and row["state"] == "held":
-                # Grace belongs to the holder's lease, never the contender.
-                reclaimable = (now > row["expires_at"] + row["grace"]
+                reclaimable = (now > row["expires_at"] + max(grace, row["grace"])
                                and row["heartbeat_at"] <= row["expires_at"])
                 if not reclaimable:
                     self._lock_event(db, now, key, "rejected", p.name, row["fencing"], None, "held")
@@ -613,27 +649,34 @@ class Store:
                                  f"from {row['holder']}")
             fencing = (row["fencing"] + 1) if row else 1
             db.execute("""INSERT INTO work_locks(key,target,action,scope,holder,worker,attempt_id,fencing,
-                state,request_id,acquired_at,heartbeat_at,expires_at,ttl,grace) VALUES(?,?,?,?,?,?,?,?, 'held',?,?,?,?,?,?)
+                state,request_id,acquired_at,heartbeat_at,expires_at,ttl,grace,wait_state)
+                VALUES(?,?,?,?,?,?,?,?, 'held',?,?,?,?,?,?,'running')
                 ON CONFLICT(key) DO UPDATE SET holder=excluded.holder,worker=excluded.worker,
                 attempt_id=excluded.attempt_id,fencing=excluded.fencing,state='held',request_id=excluded.request_id,
                 acquired_at=excluded.acquired_at,heartbeat_at=excluded.heartbeat_at,
-                expires_at=excluded.expires_at,ttl=excluded.ttl,grace=excluded.grace""",
+                expires_at=excluded.expires_at,ttl=excluded.ttl,grace=excluded.grace,wait_state='running'""",
                        (key, target, action, scope, p.name, worker, attempt_id, fencing,
                         request_id, now, now, now + ttl, ttl, grace))
             if request_id:
-                db.execute("INSERT INTO work_lock_requests(request_id,holder,key,attempt_id,fencing,created)"
-                           " VALUES(?,?,?,?,?,?)", (request_id, p.name, key, attempt_id, fencing, now))
+                db.execute("INSERT INTO work_lock_requests(request_id,holder,key,attempt_id,fencing,created,worker,ttl)"
+                           " VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(request_id) DO UPDATE SET"
+                           " attempt_id=excluded.attempt_id,fencing=excluded.fencing,created=excluded.created",
+                           (request_id, p.name, key, attempt_id, fencing, now, worker, ttl))
             self._lock_event(db, now, key, "acquired", p.name, fencing, attempt_id, worker)
             row = db.execute("SELECT * FROM work_locks WHERE key=?", (key,)).fetchone()
             return dict(self._lock_view(row, include_attempt=True), acquired=True)
 
     def _lock_owned(self, db, b, p):
         key, *_ = self._lock_key(b)
-        row = db.execute("SELECT * FROM work_locks WHERE key=?", (key,)).fetchone()
         attempt = b.get("attempt_id")
         fencing = b.get("fencing")
+        # Strict types at the store boundary (G4): bool/float fencing and
+        # malformed attempt_ids are client errors on every route.
+        if not lk.valid_attempt_id(attempt) or not lk.valid_fencing(fencing):
+            raise ValueError("invalid attempt_id or fencing")
+        row = db.execute("SELECT * FROM work_locks WHERE key=?", (key,)).fetchone()
         if (not row or row["state"] != "held" or row["holder"] != p.name
-                or not isinstance(attempt, str) or not hmac.compare_digest(row["attempt_id"], attempt)
+                or not hmac.compare_digest(row["attempt_id"], attempt)
                 or fencing != row["fencing"]):
             raise Conflict("lock not owned by this attempt")
         return key, row
@@ -647,9 +690,13 @@ class Store:
         now = time.time() if now is None else now
         with self.tx() as db:
             key, row = self._lock_owned(db, b, p)
+            if now > row["expires_at"] + max(lk.GRACE_S, row["grace"]):
+                # Past expiry+grace the attempt is dead even if nobody has
+                # reclaimed yet; reviving here would race the reclaimer.
+                raise Conflict("lock attempt expired beyond grace")
             now = max(now, row["heartbeat_at"])  # stale heartbeat must not shorten the lease
-            db.execute("UPDATE work_locks SET heartbeat_at=?,expires_at=? WHERE key=?",
-                       (now, max(row["expires_at"], now + row["ttl"]), key))
+            db.execute("UPDATE work_locks SET heartbeat_at=?,expires_at=?,wait_state=? WHERE key=?",
+                       (now, max(row["expires_at"], now + row["ttl"]), state, key))
             self._lock_event(db, now, key, "heartbeat", p.name, row["fencing"], row["attempt_id"], state)
             row = db.execute("SELECT * FROM work_locks WHERE key=?", (key,)).fetchone()
             return dict(self._lock_view(row, include_attempt=True), acquired=True)
@@ -675,7 +722,9 @@ class Store:
         out = self._lock_view(row)
         if row and row["state"] == "held":
             out["stale"] = now > row["expires_at"]
-            out["forgotten_release_candidate"] = bool(out["stale"])
+            out["forgotten_release_candidate"] = bool(
+                now > row["expires_at"] + max(lk.GRACE_S, row["grace"])
+                and row["heartbeat_at"] <= row["expires_at"])
         return out
 
     def lock_events(self, b, p=ADMIN):

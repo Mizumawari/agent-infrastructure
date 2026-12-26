@@ -681,6 +681,10 @@ class SignalsHTTP(unittest.TestCase):
 
     def test_locks_via_gateway_and_mcp_single_winner(self):
         import concurrent.futures
+        # Synthetic registry for this test only (production: measured seats
+        # registered one at a time in deployment configuration).
+        self.store.direct_seats = frozenset({"muse", "ext:hello", "ext:dot"})
+        self.gw.lock_direct_seats = frozenset({"ext:hello", "ext:dot"})
         for who in ("hello", "dot"):
             self.gw.clients[who]["locks"] = True
         # No locks permission -> 403, upstream identity is ext:<client> only.
@@ -705,3 +709,48 @@ class SignalsHTTP(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LockGatewayG5G6(unittest.TestCase):
+    """あわい G5/G6 regressions: registry mismatch and upstream validation."""
+
+    def test_load_clients_locks_without_registry_is_startup_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "c.json"
+            base = {"sha256": "0" * 64, "exports": [], "locks": True}
+            f.write_text(json.dumps({"hello": base}))
+            with self.assertRaises(ValueError):
+                load_clients(f)
+            self.assertTrue(load_clients(f, frozenset({"ext:hello"})))
+
+    def test_upstream_lock_response_validation(self):
+        from agentinfra.gateway import Handler
+        body = {"target": "PR85", "action": "review", "repo": "Mizumawari/bot-workspace"}
+        expected = Handler._lock_expected("acquire", body)
+        self.assertEqual(expected, ("bot-workspace#85", "verify", ""))
+        good = {"held": True, "target": "bot-workspace#85", "action": "verify", "scope": "",
+                "holder": "ext:hello", "worker": "ext:hello", "fencing": 1, "state": "held",
+                "acquired_at": 1.0, "heartbeat_at": 1.0, "expires_at": 2.0,
+                "acquired": True, "attempt_id": "a" * 32}
+        ok = Handler._lock_response_ok
+        self.assertTrue(ok("acquire", body, expected, "ext:hello", good))
+        for bad in ({"acquired": True},                       # shape-only success
+                    dict(good, holder="ext:dot"),             # other seat's grant
+                    dict(good, acquired="yes"),               # non-bool
+                    dict(good, attempt_id=None),
+                    dict(good, fencing=True),
+                    dict(good, target="bot-workspace#86"),    # key mismatch
+                    dict(good, action="fix"),
+                    dict(good, expires_at=float("inf"))):
+            self.assertFalse(ok("acquire", body, expected, "ext:hello", bad), bad)
+        rejected = dict(good, acquired=False, holder="ext:dot")
+        del rejected["attempt_id"]
+        self.assertTrue(ok("acquire", body, expected, "ext:hello", rejected))
+        self.assertFalse(ok("acquire", body, expected, "ext:hello",
+                            dict(rejected, attempt_id="a" * 32)))
+        # Malformed requests are refused before upstream.
+        for bad_body in ({"target": "PR85", "action": "verify"},
+                         {"target": "t#1", "action": "frobnicate"},
+                         {"target": "t#1", "action": "verify", "grace_s": 0}):
+            with self.assertRaises(ValueError):
+                Handler._lock_expected("acquire", bad_body)

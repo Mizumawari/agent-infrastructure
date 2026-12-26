@@ -5,34 +5,63 @@ identity beyond the authenticated token/client, and not proof the work is
 correct. Relay trial restart is a separate owner decision; nothing here
 restarts it.
 """
+import os
 import re
 import unicodedata
 
-# Actions that may run in parallel on the same target because they are
-# different keys. Anything not listed still gets its own key; this list is
-# the explicit enumeration audit M2 asks for, not an allow-list.
+# Fixed action vocabulary (audit G3). Synonyms outside this table are
+# rejected rather than becoming a separate key by accident. Actions in
+# PARALLEL_ACTIONS may run in parallel on the same target because they are
+# different keys; assign/monitor are issuer bookkeeping actions.
 PARALLEL_ACTIONS = ("implement", "verify", "audit", "adopt", "integrate", "fix", "execute")
+ACTIONS = frozenset(PARALLEL_ACTIONS + ("assign", "monitor"))
 
 ACTION_ALIASES = {
-    "実装": "implement", "確認": "verify", "検証": "verify", "監査": "audit",
-    "採否": "adopt", "判断": "adopt", "統合": "integrate", "修正": "fix",
-    "実行": "execute", "分担": "assign", "停滞監視": "monitor",
+    "実装": "implement",
+    "確認": "verify", "検証": "verify", "再確認": "verify", "レビュー": "verify",
+    "check": "verify", "review": "verify", "recheck": "verify",
+    "監査": "audit",
+    "採否": "adopt", "判断": "adopt",
+    "統合": "integrate",
+    "修正": "fix",
+    "実行": "execute",
+    "分担": "assign",
+    "停滞監視": "monitor",
 }
 
-# Direct handoff is allowed only for seats that can authenticate to the
-# lock store, check before starting and stop, heartbeat, and release, with
-# a unique seat name. Everyone else stays issuer-mediated. Quarantine is
-# never included. This registry is deliberately conservative: a seat is
-# added only after its lock round-trip is measured, not by analogy.
-DIRECT_SEATS = frozenset({"muse", "ext:hello", "ext:dot", "ext:grok"})
+# Direct handoff is allowed only for seats whose lock round-trip has been
+# measured. The built-in registry therefore contains only the internal
+# issuer seat. External seats are added one at a time through deployment
+# configuration (see direct_seats_from_env / gateway --lock-direct-seat)
+# for their measurement round-trip, and stay registered only if it passes;
+# clients.json "locks": true without a registry entry is a startup error.
+# Everyone else stays issuer-mediated. Quarantine is never included.
+DIRECT_SEATS = frozenset({"muse"})
 ISSUER_MEDIATED = frozenset({
     "Codex", "Claude Code", "Gemini", "ChatGPT Work", "duet", "あわい",
     "Grok管理", "hello", "dot",
 })
 
-_REPO_NUM = re.compile(r"^(?P<repo>[A-Za-z0-9_.-]+)#(?P<num>[0-9]+)$")
+# Server-fixed reclaim grace (audit G1): never client input.
+GRACE_S = 3600
+# request_id duplicate window (audit G2): response-loss retries only.
+REQUEST_ID_WINDOW_S = 300
+
+_REPO = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
+_REPO_NUM = re.compile(
+    rf"^(?:(?P<owner>{_REPO})\s*/\s*)?(?P<repo>{_REPO}?)(?:\.git)?\s*#\s*(?P<num>[0-9]+)$")
 _PR_NUM = re.compile(r"^(?:PR|Issue)\s*#?\s*(?P<num>[0-9]+)$", re.I)
-_HASH_NUM = re.compile(r"^#(?P<num>[0-9]+)$")
+_HASH_NUM = re.compile(r"^#\s*(?P<num>[0-9]+)$")
+_GITHUB_URL = re.compile(
+    rf"^(?:https?://)?(?:www\.)?github\.com/(?P<owner>{_REPO})/(?P<repo>{_REPO}?)(?:\.git)?"
+    rf"/(?:pull|issues)/(?P<num>[0-9]+)(?:[/?#].*)?$", re.I)
+_GITHUB_REPO_URL = re.compile(
+    rf"^(?:https?://)?(?:www\.)?github\.com/(?P<owner>{_REPO})/(?P<repo>{_REPO}?)(?:\.git)?/?$",
+    re.I)
+_SSH_REPO = re.compile(rf"^git@github\.com:(?P<owner>{_REPO})/(?P<repo>{_REPO}?)(?:\.git)?$", re.I)
+_SLUG = re.compile(r"^[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*$")
+_SCOPE = re.compile(r"^[a-z0-9]+(?:[._=@,;+-][a-z0-9]+)*$")
+_ATTEMPT = re.compile(r"^[0-9a-f]{32}$")
 
 
 def _clean(value, field, limit=200):
@@ -45,47 +74,89 @@ def _clean(value, field, limit=200):
     return value
 
 
-def canonical_target(value, repo_hint=None):
-    """One spelling per target: `repo#123` when a repo is known.
+def _repo_name(value):
+    """Canonical repo slug from repo / owner/repo / URL / .git spellings."""
+    raw = _clean(value, "repo", 200).replace("＃", "#")
+    for pattern in (_GITHUB_REPO_URL, _SSH_REPO):
+        m = pattern.match(raw)
+        if m:
+            return m.group("repo").lower()
+    m = re.fullmatch(rf"(?:{_REPO}\s*/\s*)?(?P<repo>{_REPO}?)(?:\.git)?", raw)
+    if not m:
+        raise ValueError("invalid repo")
+    return m.group("repo").lower()
 
-    Aliases such as `PR85`, `PR #85` and `bot-workspace#85` collapse only
-    when the repo is supplied (in the value or via repo_hint); a bare
-    number without a repo stays distinct rather than guessing.
+
+def canonical_target(value, repo_hint=None):
+    """One spelling per target; unrecognised shapes are rejected (G3).
+
+    Repo targets canonicalise to ``repo#123``: owner presence, GitHub
+    pull/issue URLs, whitespace around ``#``/``/`` and a ``.git`` suffix
+    all collapse. ``PR85``/``#85`` need an explicit repo (in the value or
+    via repo_hint); a bare number is ambiguous and rejected rather than
+    guessed. Non-repo targets must be plain slugs (``a77-e2``); anything
+    else (paths, other URLs, free text) is rejected so an unlisted alias
+    cannot silently become a second key. A repo_hint that disagrees with
+    a repo already in the target is rejected, not split.
     """
     raw = _clean(value, "target").replace("＃", "#")
-    if repo_hint is not None and (not isinstance(repo_hint, str) or len(repo_hint) > 100
-                                  or any(c.isspace() for c in repo_hint)):
-        raise ValueError("invalid repo")
-    hint = (repo_hint or "").lower()
-    # Literal repo named pr/issue: only the explicit hint disambiguates.
-    m = _REPO_NUM.match(raw)
-    if m and m.group("repo").lower() in ("pr", "issue") and hint == m.group("repo").lower():
-        return f"{hint}#{int(m.group('num'))}"
-    # PR/Issue forms first: "PR#85" must not parse as repo "pr" (Codex counterexample).
-    m = _PR_NUM.match(raw) or _HASH_NUM.match(raw)
+    hint = _repo_name(repo_hint) if repo_hint is not None else None
+
+    m = _GITHUB_URL.match(raw)
     if m:
-        return f"{hint}#{int(m.group('num'))}" if hint else f"#{int(m.group('num'))}"
-    m = _REPO_NUM.match(raw)
-    if m:
-        return f"{m.group('repo').lower()}#{int(m.group('num'))}"
-    return raw.lower()
+        repo, num = m.group("repo").lower(), int(m.group("num"))
+    else:
+        m = _PR_NUM.match(raw) or _HASH_NUM.match(raw)
+        if m:
+            if hint is None:
+                raise ValueError("target needs a repo")
+            return f"{hint}#{int(m.group('num'))}"
+        m = _REPO_NUM.match(raw)
+        if m:
+            repo, num = m.group("repo").lower(), int(m.group("num"))
+            # A literal repo named pr/issue is indistinguishable from the
+            # PR/Issue shorthand unless the hint names it explicitly.
+            if repo in ("pr", "issue") and m.group("owner") is None and hint != repo:
+                if hint is None:
+                    raise ValueError("target needs a repo")
+                return f"{hint}#{num}"
+        elif _SLUG.match(raw):
+            if hint is not None:
+                raise ValueError("repo hint with non-repo target")
+            return raw.lower().replace("_", "-")
+        else:
+            raise ValueError("invalid target")
+    if hint is not None and hint != repo:
+        raise ValueError("repo hint disagrees with target")
+    return f"{repo}#{num}"
 
 
 def canonical_action(value):
     raw = _clean(value, "action", 64)
-    return ACTION_ALIASES.get(raw, raw.lower())
+    action = ACTION_ALIASES.get(raw, ACTION_ALIASES.get(raw.lower(), raw.lower()))
+    if action not in ACTIONS:
+        raise ValueError("unknown action")
+    return action
 
 
 def canonical_scope(value):
-    """Identity scope: version/range that makes work the same or different.
+    """Identity scope under a fixed grammar (G3).
 
-    Empty means the whole target. A changed head is a different scope only
-    when the issuer says so explicitly; replacement of an old lock is a
-    recorded handover, never a silent parallel acquire (see docs).
+    Empty means the whole target. Dash variants, ``:`` vs ``=``,
+    whitespace around separators and ``_`` vs ``-`` collapse; anything
+    outside the grammar is rejected instead of minting a distinct key.
     """
     if value is None or value == "":
         return ""
-    return _clean(value, "scope").lower()
+    raw = _clean(value, "scope").lower()
+    raw = re.sub(r"[‐‑‒–—―−]", "-", raw)
+    raw = raw.replace(":", "=").replace("_", "-")
+    raw = re.sub(r"\s*([._=@,;+-])\s*", r"\1", raw)
+    raw = re.sub(r"-{2,}", "-", raw)
+    raw = re.sub(r"={2,}", "=", raw)
+    if not _SCOPE.match(raw):
+        raise ValueError("invalid scope")
+    return raw
 
 
 def lock_key(target, action, scope="", repo_hint=None):
@@ -94,5 +165,30 @@ def lock_key(target, action, scope="", repo_hint=None):
                       canonical_scope(scope)))
 
 
-def direct_eligible(seat):
-    return seat in DIRECT_SEATS
+def valid_attempt_id(value):
+    return isinstance(value, str) and bool(_ATTEMPT.match(value))
+
+
+def valid_fencing(value):
+    return type(value) is int and 1 <= value <= 2**62
+
+
+def direct_eligible(seat, registry=None):
+    return seat in (DIRECT_SEATS if registry is None else registry)
+
+
+def direct_seats_from_env(env=None):
+    """Deployment registry: built-in measured seats plus configured ones.
+
+    ``AGENT_INFRA_LOCK_DIRECT_SEATS`` is a comma-separated list of seat
+    names (``ext:<client>`` for gateway clients). It is how a seat is
+    registered for its measurement round-trip and, if that passes, kept;
+    it is never populated from client input.
+    """
+    env = os.environ if env is None else env
+    raw = env.get("AGENT_INFRA_LOCK_DIRECT_SEATS", "")
+    seats = {s.strip() for s in raw.split(",") if s.strip()}
+    for seat in seats:
+        if not re.fullmatch(r"(?:ext:)?[a-z][a-z0-9-]{0,63}", seat):
+            raise ValueError("invalid direct lock seat in configuration")
+    return DIRECT_SEATS | seats

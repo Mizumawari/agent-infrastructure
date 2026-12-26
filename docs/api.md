@@ -63,24 +63,37 @@ authenticated token/client, nor that the work is correct, and it is not
 for owner-gate exclusivity (funds/LIVE). Relay trial restart is a separate
 owner decision; deploying this does not restart it.
 
-- `POST /v1/locks/acquire` (scope `lock`) `{target, action, scope?, repo?, worker?, ttl_s=10800, grace_s=3600, request_id?}`
+- `POST /v1/locks/acquire` (scope `lock`) `{target, action, scope?, repo?, worker?, ttl_s=10800, request_id?}`
   → `{acquired, holder, worker, fencing, attempt_id?, expires_at, ...}`.
   `acquired:false` means another seat holds it: stop before starting.
-  `request_id` is the response-loss idempotency key: same seat + same
-  `request_id` returns the same attempt (`duplicate:true`); another seat
-  reusing it is 409. `worker` names the real worker when the issuer holds
+  Keys are closed under canonicalisation: repo targets collapse owner
+  presence, GitHub pull/issue URLs, whitespace and `.git` to `repo#123`
+  (`PR85`/`#85` need an explicit repo), actions are a fixed vocabulary
+  with a synonym table, and scopes follow a fixed grammar; anything
+  outside is 400, never a silently distinct key.
+  `request_id` is the response-loss idempotency key, bound to
+  holder+key+worker+ttl (any difference is 409): the same attempt is
+  returned (`duplicate:true`) only within 300 s of acquiring and before
+  expiry; later retries go through the normal acquire decision, and a
+  retry after release/reclaim is 409 rather than resurrecting the work.
+  `worker` names the real worker when the issuer holds
   the lock for an issuer-mediated seat (holder stays the issuer until
   receipt is confirmed; one `attempt_id` joins acquire→launch→receipt→release).
 - `POST /v1/locks/heartbeat` `{target, action, scope?, repo?, attempt_id, fencing, state?: running|waiting}`
   extends expiry. Approval waits and long runs heartbeat with
-  `state:"waiting"`. Reclaim is never TTL-only: a lock is reclaimable only
-  after `expires_at + grace_s` with no heartbeat since expiry.
+  `state:"waiting"` (observable as `wait_state` in check responses).
+  Reclaim is never TTL-only and grace is server-fixed (3600 s, not client
+  input): a lock is reclaimable only after `expires_at + grace` with no
+  heartbeat since expiry, and a heartbeat past `expires_at + grace` is
+  refused instead of reviving a dead attempt. `attempt_id` (32 hex) and
+  `fencing` (positive int) are strictly typed at the store boundary.
 - `POST /v1/locks/release` `{target, action, scope?, repo?, attempt_id, fencing}`
   — holder + attempt + fencing must all match; other seats and stale
   holders get 409. Fencing increases monotonically per key and survives
   release, so an old holder's completion cannot close a new attempt.
-- `POST /v1/locks/check` → holder/fencing/expiry and
-  `forgotten_release_candidate` when held past expiry; never exposes
+- `POST /v1/locks/check` → holder/fencing/expiry/wait_state and
+  `forgotten_release_candidate` only once reclaimable (past expiry+grace
+  with no heartbeat since expiry); never exposes
   `attempt_id`, and a check never grants the right to start.
 - `POST /v1/locks/events` → append-only acquire/rejected/reclaimed/
   heartbeat/released log for the key (countable after the fact).
@@ -89,10 +102,16 @@ owner decision; deploying this does not restart it.
   bundle re-posts — or stay outside the relay scope. An optional lock that
   a route can bypass is not a single issuer.
 - Direct handoff seats are only those that can authenticate here, check
-  before starting and stop, heartbeat, and release under a unique name
-  (`agentinfra/locks.py` `DIRECT_SEATS`, added only after a measured
-  round-trip). Everyone else stays issuer-mediated; quarantine seats are
-  never included and receive none of this.
+  before starting and stop, heartbeat, and release under a unique name.
+  The built-in registry (`agentinfra/locks.py` `DIRECT_SEATS`) holds only
+  measured seats (currently `muse`); an external seat is registered one
+  at a time in deployment configuration (`AGENT_INFRA_LOCK_DIRECT_SEATS`
+  on the internal API, `--lock-direct-seat` on the gateway) for its
+  measurement round-trip and kept only if that passes. Acquire by an
+  unregistered seat is 403 (no admin bypass), and a gateway client with
+  `"locks": true` but no registry entry is a startup error. Everyone
+  else stays issuer-mediated; quarantine seats are never included and
+  receive none of this.
 
 ## Signals (notification layer)
 A signal says "something changed, look here". It carries a reference and a hash, never the artefact, data or secrets. Delivery is at least once; `seq` gives a total order, causal order is not guaranteed (verify the referenced artefact by `sha256`). The job queue and event feed are unchanged; signals are an additional table and cannot stop them.
