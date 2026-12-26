@@ -733,7 +733,7 @@ class LockGatewayG5G6(unittest.TestCase):
                 "wait_state": "running",
                 "acquired_at": 1.0, "heartbeat_at": 1.0, "expires_at": 10801.0,
                 "acquired": True, "attempt_id": "a" * 32}
-        ok = Handler._lock_response_ok
+        ok = lambda *a: Handler._lock_response_ok(*a, now=100.0)
         self.assertTrue(ok("acquire", body, expected, "ext:hello", good))
         for bad in ({"acquired": True},                       # shape-only success
                     dict(good, holder="ext:dot"),             # other seat's grant
@@ -822,12 +822,27 @@ class LockGatewayG5G6(unittest.TestCase):
                                  heartbeat_at=1301.0, expires_at=1311.0)))
         self.assertFalse(ok("heartbeat", hb2, expected, "ext:hello",
                             dict(good, expires_at=good["heartbeat_at"] + 10.5)))
-        rej0 = dict(good, acquired=False, holder="ext:dot")
+        rej0 = dict(good, acquired=False, holder="ext:dot", worker="ext:dot")
         del rej0["attempt_id"]
         for span in (1, 604801):
             self.assertFalse(ok("acquire", body, expected, "ext:hello",
                                 dict(rej0, expires_at=rej0["heartbeat_at"] + span)))
-        rejected = dict(good, acquired=False, holder="ext:dot")
+        # H1 freshness: expired acquire/heartbeat success is refused.
+        expired = dict(good, acquired_at=1.0, heartbeat_at=1.0, expires_at=11.0)
+        self.assertFalse(Handler._lock_response_ok(
+            "acquire", dict(body, ttl_s=10), expected, "ext:hello", expired, now=100.0))
+        self.assertFalse(Handler._lock_response_ok(
+            "heartbeat", hb2, expected, "ext:hello", expired, now=100.0))
+        self.assertFalse(ok("acquire", body, expected, "ext:hello",
+                            dict(good, worker="ext:dot")))
+        for bad_worker in ("   ", "x" * 101):
+            self.assertFalse(ok("heartbeat", hb2, expected, "ext:hello",
+                                dict(good, worker=bad_worker)))
+        with self.assertRaises(ValueError):
+            Handler._lock_expected("events", dict(body, limit=0))
+        with self.assertRaises(ValueError):
+            Handler._lock_expected("acquire", dict(body, worker="ext:dot"), "ext:hello")
+        rejected = dict(good, acquired=False, holder="ext:dot", worker="ext:dot")
         del rejected["attempt_id"]
         # Holder TTL may exceed the contender's requested TTL on rejection.
         self.assertTrue(ok("acquire", dict(body, ttl_s=10), expected, "ext:hello",

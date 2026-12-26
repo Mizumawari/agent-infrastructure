@@ -577,7 +577,7 @@ class Handler(BaseHTTPRequestHandler):
     }
 
     @classmethod
-    def _lock_expected(cls, op, body):
+    def _lock_expected(cls, op, body, seat=None):
         """Canonical (target, action, scope) the upstream must echo back.
 
         Raises ValueError for any malformed request, so a bad key shape is
@@ -598,7 +598,10 @@ class Handler(BaseHTTPRequestHandler):
                     and re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", body["request_id"])):
                 raise ValueError("request_id")
             if "worker" in body:
-                lk._clean(body["worker"], "worker", 100)
+                worker = lk._clean(body["worker"], "worker", 100)
+                if seat is not None and worker != seat \
+                        and worker not in lk.ISSUER_MEDIATED:
+                    raise ValueError("worker")
         if op in ("heartbeat", "release"):
             if not lk.valid_attempt_id(body.get("attempt_id")) \
                     or not lk.valid_fencing(body.get("fencing")):
@@ -606,8 +609,8 @@ class Handler(BaseHTTPRequestHandler):
         if op == "heartbeat" and body.get("state", "running") not in ("running", "waiting"):
             raise ValueError("state")
         if op == "events":
-            for key, hi in (("after", 2**62), ("limit", 1000)):
-                if key in body and (type(body[key]) is not int or not 0 <= body[key] <= hi):
+            for key, lo, hi in (("after", 0, 2**62), ("limit", 1, 1000)):
+                if key in body and (type(body[key]) is not int or not lo <= body[key] <= hi):
                     raise ValueError(key)
         return expected
 
@@ -618,7 +621,7 @@ class Handler(BaseHTTPRequestHandler):
         return type(value) is float and math.isfinite(value) and abs(value) <= 10**15
 
     @classmethod
-    def _lock_response_ok(cls, op, body, expected, seat, out):
+    def _lock_response_ok(cls, op, body, expected, seat, out, now=None):
         """Fail-closed shape check for upstream lock responses (G6).
 
         A success the seat may act on must name this seat as holder (when
@@ -691,8 +694,17 @@ class Handler(BaseHTTPRequestHandler):
         span = out["expires_at"] - out["heartbeat_at"]
         if not float(span).is_integer() or not 10 <= span <= 7 * 86400:
             return False
-        if not isinstance(out.get("worker"), str) or not out["worker"]:
+        if not isinstance(out.get("worker"), str) or not out["worker"] \
+                or len(out["worker"]) > 100 or out["worker"] != out["worker"].strip() \
+                or (out["worker"] != out["holder"]
+                    and out["worker"] not in lk.ISSUER_MEDIATED):
             return False
+        # H1 freshness: a success the seat may act on must still be live.
+        if op == "heartbeat" or (op == "acquire" and out.get("acquired") is True):
+            moment = time.time() if now is None else now
+            if out["expires_at"] <= moment or out["heartbeat_at"] > moment + 5 \
+                    or out["acquired_at"] > moment + 5:
+                return False
         if out.get("wait_state") not in ("running", "waiting"):
             return False
         if op == "acquire":
@@ -746,7 +758,7 @@ class Handler(BaseHTTPRequestHandler):
         if op not in self._LOCK_FIELDS:
             return 404, {"error": "not_found"}
         try:
-            expected = self._lock_expected(op, body)
+            expected = self._lock_expected(op, body, seat)
             data = json.dumps(body, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
         except (ValueError, UnicodeEncodeError, RecursionError):
             return 400, {"error": "invalid_request"}
