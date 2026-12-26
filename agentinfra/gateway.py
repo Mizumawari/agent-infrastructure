@@ -56,6 +56,7 @@ FLAG_MAX_PAGES = 20             # upstream pages scanned per flag read
 # It exposes no capability beyond signals/exports; the bearer token identifies
 # the client and therefore the ext:<client> seat.
 MCP_MAX_BODY = 16 * 1024
+MCP_RPM = 180  # MCP clients re-initialize/list tools around each call; publish limits stay separate
 MCP_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 MCP_SIGNAL_FIELDS = {"event_id", "type", "ref", "to", "sha256", "summary", "caused_by",
                      "ttl_s", "requested_action", "context_ref", "deadline"}
@@ -269,6 +270,7 @@ class Gateway(ThreadingHTTPServer):
         self.require_access = require_access or bool(access_aud)
         self.access_aud = access_aud
         self.rates = RateLimiter(rpm, clock)
+        self.mcp_rates = RateLimiter(MCP_RPM, clock)
         self.unauth = RateLimiter(unauth_rpm, clock)  # one shared bucket for failed/absent auth
         self.slots = threading.BoundedSemaphore(max_concurrency)
         # Cap connections still in the request-read phase (before do_GET /
@@ -391,7 +393,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.respond(401, {"error": "unauthorized"})
             return None
-        if not self.server.rates.permit(name):
+        limiter = self.server.mcp_rates if self.path.split("?", 1)[0] == "/mcp" else self.server.rates
+        if not limiter.permit(name):
             self.respond(429, {"error": "rate_limited"}, name)
             return None
         return clients, name
