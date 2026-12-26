@@ -232,6 +232,7 @@ class SignalsHTTP(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
+        (root / "status.json").write_text(json.dumps(envelope(time.time())))
         self.store = Store(root / "db")
         self.admin = "a" * 40
         self.internal = Server(("127.0.0.1", 0), self.store, self.admin, access_log=False)
@@ -241,11 +242,16 @@ class SignalsHTTP(unittest.TestCase):
         self.plain = self.store.create_token("muse", ["signal", "subscribe"])
         self.tokens = {n: n[0] * 40 for n in ("dot", "reader", "writer", "none")}
         self.tokens["awai"] = "q" * 40
+        self.tokens["hello"] = "h" * 40
         perms = {"dot": {"publish": True, "subscribe": True}, "reader": {"subscribe": True},
                  "writer": {"publish": True}, "none": {},
-                 "awai": {"publish": True, "subscribe": True}}
+                 "awai": {"publish": True, "subscribe": True},
+                 "hello": {"publish": True, "subscribe": True}}
         clients = {n: {"sha256": hashlib.sha256(t.encode()).hexdigest(), "exports": [], "signals": perms[n]}
                    for n, t in self.tokens.items()}
+        clients["hello"].update({"exports": ["status"], "mcp": True})
+        for who in ("reader", "writer", "none"):
+            clients[who]["mcp"] = True
         self.gw = Gateway(("127.0.0.1", 0), root, clients, rpm=100, internal_url=self.iurl,
                           proxy_token=self.proxy, signal_rpm=5, flag_seats=("awai",))
         self.start(self.gw)
@@ -522,6 +528,10 @@ class SignalsHTTP(unittest.TestCase):
                     load_clients(f)
             f.write_text(json.dumps({"dot": dict(base, signals={"publish": True, "subscribe": False})}))
             self.assertTrue(load_clients(f))
+            for bad in ({"mcp": "yes"}, {"unknown": True}):
+                f.write_text(json.dumps({"dot": dict(base, **bad)}))
+                with self.assertRaises(ValueError):
+                    load_clients(f)
 
     def test_access_jwt_requires_numeric_unexpired_exp(self):
         import base64
@@ -546,6 +556,120 @@ class SignalsHTTP(unittest.TestCase):
         self.assertFalse(Handler._access_ok(DummyHandler(make_jwt({"exp": True}))))
         self.assertFalse(Handler._access_ok(DummyHandler(make_jwt({"exp": 1}))))
         self.assertTrue(Handler._access_ok(DummyHandler(make_jwt({"exp": time.time() + 300}))))
+
+    def mcp(self, who="hello", method="tools/list", params=None, request_id=1, headers=None, raw=None):
+        body = raw if raw is not None else {"jsonrpc": "2.0", "id": request_id, "method": method,
+                                            "params": params or {}}
+        h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        h.update(headers or {})
+        return self.call(self.base, "/mcp", self.tokens.get(who, who), body, h)
+
+    def mcp_tool(self, tool, args, who="hello"):
+        code, out = self.mcp(who, "tools/call", {"name": tool, "arguments": args})
+        self.assertEqual(code, 200, out)
+        return out["result"]
+
+    def test_mcp_initialize_and_tools(self):
+        code, out = self.mcp(method="initialize", params={
+            "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "hello", "version": "1"}})
+        self.assertEqual(code, 200)
+        self.assertEqual(out["result"]["protocolVersion"], "2025-03-26")
+        self.assertIn("ext:hello", out["result"]["instructions"])
+        code, out = self.mcp(method="tools/list")
+        self.assertEqual([t["name"] for t in out["result"]["tools"]],
+                         ["inbox_poll", "inbox_ack", "inbox_emit", "snapshot_get"])
+        # MCP is opt-in per client even when the same bearer can use REST signals.
+        self.assertEqual(self.mcp("dot")[0], 403)
+        self.assertEqual(self.mcp(None)[0], 401)
+        self.assertEqual(self.call(self.base, "/mcp", self.tokens["hello"], method="GET")[0], 405)
+        self.assertEqual(self.call(self.base, "/mcp", self.tokens["hello"], b"{}", method="DELETE")[0], 405)
+
+    def test_mcp_signal_roundtrip_and_cursor(self):
+        mus = Principal("muse", frozenset({"signal"}), None)
+        self.store.publish({"event_id": "h1", "type": "review.requested", "ref": "repo#82",
+                            "to": "ext:hello", "requested_action": "review"}, mus)
+        self.store.publish({"event_id": "h2", "type": "note.posted", "ref": "x", "to": "ext:dot"}, mus)
+        result = self.mcp_tool("inbox_poll", {"limit": 20})
+        self.assertFalse(result["isError"])
+        rows = result["structuredContent"]["signals"]
+        self.assertEqual([r["event_id"] for r in rows], ["h1"])
+        self.assertEqual(json.loads(result["content"][0]["text"]), result["structuredContent"])
+        result = self.mcp_tool("inbox_ack", {"seq": rows[0]["seq"]})
+        self.assertEqual(result["structuredContent"], {"consumer": "ext:hello", "seq": rows[0]["seq"]})
+        # Omitting after now uses the server-side cursor, so local state loss cannot replay h1.
+        self.assertEqual(self.mcp_tool("inbox_poll", {})["structuredContent"]["signals"], [])
+        result = self.mcp_tool("inbox_emit", {"signal": {
+            "event_id": "h1-done", "type": "job.done", "ref": "repo#82", "to": "muse",
+            "caused_by": "h1", "summary": "reviewed"}})
+        self.assertFalse(result["isError"], result)
+        row = [r for r in self.store.signals({"after": "0"})["signals"] if r["event_id"] == "h1-done"][0]
+        self.assertEqual((row["from"], row["to"], row["caused_by"]), ("ext:hello", "muse", "h1"))
+
+    def test_mcp_snapshot_and_validation(self):
+        result = self.mcp_tool("snapshot_get", {"name": "status"})
+        self.assertEqual(result["structuredContent"]["data"], {"ok": True})
+        for tool, args in (("snapshot_get", {"name": "catalog"}),
+                           ("inbox_poll", {"wait": 11}),
+                           ("inbox_poll", {"after": True}),
+                           ("inbox_ack", {"seq": -1}),
+                           ("inbox_emit", {"signal": {"event_id": "x", "type": "job.done", "ref": "x",
+                                                       "from": "muse"}}),
+                           ("inbox_emit", {"signal": {"event_id": "x", "type": "job.done"}})):
+            code, out = self.mcp(method="tools/call", params={"name": tool, "arguments": args})
+            if tool == "snapshot_get":
+                self.assertTrue(out["result"]["isError"], out)
+            else:
+                self.assertEqual(out["error"]["code"], -32602, out)
+        self.assertEqual(self.mcp(method="nope")[1]["error"]["code"], -32601)
+        self.assertEqual(self.mcp(raw=b"{")[0], 400)
+        self.assertEqual(self.mcp(headers={"Origin": "https://example.invalid"})[0], 403)
+        self.assertEqual(self.mcp(headers={"Content-Type": "text/plain"})[0], 415)
+        # Notifications get 202 and no JSON-RPC body.
+        req = urllib.request.Request(self.base + "/mcp", data=json.dumps(
+            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}).encode(), headers={
+                "Authorization": "Bearer " + self.tokens["hello"], "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream"}, method="POST")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            self.assertEqual((r.status, r.read()), (202, b""))
+
+
+    def test_mcp_partial_permissions_and_shared_publish_budget(self):
+        for who, expected in (("reader", ["inbox_poll", "inbox_ack"]),
+                              ("writer", ["inbox_emit"]), ("none", [])):
+            code, out = self.mcp(who, "tools/list")
+            self.assertEqual([t["name"] for t in out["result"]["tools"]], expected)
+        for who, tool, args in (("reader", "inbox_emit", {"signal": self.sig("no1")}),
+                                ("writer", "inbox_poll", {}),
+                                ("none", "inbox_poll", {}),
+                                ("hello", [], {})):
+            code, out = self.mcp(who, "tools/call", {"name": tool, "arguments": args})
+            self.assertEqual(out["error"]["code"], -32602, out)
+        # REST and MCP publishes share the same 5/min budget; ack remains available.
+        for i in range(3):
+            self.assertEqual(self.ext("hello", body=self.sig(f"budget-rest-{i}", to="muse"))[0], 200)
+        for i in range(2):
+            self.assertFalse(self.mcp_tool("inbox_emit", {"signal": self.sig(f"budget-mcp-{i}", to="muse")})["isError"])
+        self.assertTrue(self.mcp_tool("inbox_emit", {"signal": self.sig("budget-over", to="muse")})["isError"])
+        self.assertFalse(self.mcp_tool("inbox_ack", {"seq": 0})["isError"])
+
+    def test_mcp_protocol_header_and_batch(self):
+        self.assertEqual(self.mcp(headers={"MCP-Protocol-Version": "2099-01-01"})[0], 400)
+        self.assertEqual(self.mcp(headers={"MCP-Protocol-Version": "2025-06-18"})[0], 200)
+        batch = [{"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}},
+                 {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}]
+        code, out = self.mcp(raw=json.dumps(batch).encode())
+        self.assertEqual(code, 200)
+        self.assertEqual([x["id"] for x in out], [1, 2])
+        self.assertEqual(self.mcp(raw=json.dumps(batch).encode(),
+                                  headers={"MCP-Protocol-Version": "2025-06-18"})[0], 400)
+        code, out = self.mcp(raw=b'{"jsonrpc":"2.0","id":1e999,"method":"ping"}')
+        self.assertEqual((code, out["id"]), (400, None))
+        # Invalid numeric/surrogate JSON values are a clean 400, not a dropped connection.
+        for raw in (b'{"event_id":"bad1","type":"note.posted","ref":1e999}',
+                    b'{"event_id":"bad2","type":"note.posted","ref":"\\ud800"}'):
+            self.assertEqual(self.ext("hello", body=raw)[0], 400)
+
 
 
 if __name__ == "__main__":
