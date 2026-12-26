@@ -37,10 +37,26 @@ Reachability by seat: dot — Gateway HTTPS, direct (design target; real connect
 ## MCP facade (opt-in per client)
 `POST /mcp` is a stateless Streamable HTTP MCP facade over the same gateway bearer, client permissions and external-seat identity. It adds no capability beyond the REST signal/export surface. Enable it per client with `"mcp": true` in clients.json; other clients get 403 even if their bearer works on REST. Supported JSON-RPC methods are `initialize`, `ping`, `tools/list`, `tools/call`, and notifications (202, no body). GET/DELETE are 405: there is no server-initiated SSE stream or session to terminate. Requests with an `Origin` header are refused; this endpoint is for server-side MCP clients, not browsers.
 
-Tools are generated from the client's existing permissions: `inbox_poll` and `inbox_ack` require `signals.subscribe`, `inbox_emit` requires `signals.publish`, and `snapshot_get` only lists exports already allowed for that client. `inbox_poll` without `after` uses the server-side ack cursor, so a client whose local workspace is lost does not replay acknowledged signals. Ack means triaged/accepted, not completed; completion or failure is a separate `inbox_emit` signal with `caused_by` set to the assignment event. `inbox_emit` accepts only the signal fields listed in [api.md](api.md#signals-notification-layer) except `from` (identity is always `ext:<client>`), and the encoded signal remains capped at 1 KiB. Tool results carry both text JSON and `structuredContent`; upstream/permission failures return `isError: true` without leaking internal detail.
+Tools are generated from the client's existing permissions (lock tools additionally require `"locks": true`, see below): `inbox_poll` and `inbox_ack` require `signals.subscribe`, `inbox_emit` requires `signals.publish`, and `snapshot_get` only lists exports already allowed for that client. `inbox_poll` without `after` uses the server-side ack cursor, so a client whose local workspace is lost does not replay acknowledged signals. Ack means triaged/accepted, not completed; completion or failure is a separate `inbox_emit` signal with `caused_by` set to the assignment event. `inbox_emit` accepts only the signal fields listed in [api.md](api.md#signals-notification-layer) except `from` (identity is always `ext:<client>`), and the encoded signal remains capped at 1 KiB. Tool results carry both text JSON and `structuredContent`; upstream/permission failures return `isError: true` without leaking internal detail.
 
 Example client entry (hash only; plaintext stays in the client's secret store):
 `{"hello": {"sha256": "...", "exports": ["status"], "signals": {"publish": true, "subscribe": true}, "mcp": true}}`
+
+## Work locks (opt-in per client)
+`POST /v1/locks/{acquire,heartbeat,release,check,events}` over the same
+gateway bearer, enabled per client with `"locks": true` in clients.json
+(default none). No SSH key and no internal token: the gateway forwards to
+the internal lock API with the proxy token and `X-Infra-Act-As:
+ext:<client>`, scope `lock`, so the holder identity is always the
+authenticated external seat. Body ≤ 1 KiB, acquire ≤ 60/min per client
+(separate from the signal publish budget), upstream failures surface as
+503 `locks_unavailable` without detail, and a client without `locks`
+gets 403 before upstream is called. MCP clients with `"mcp": true` and
+`"locks": true` additionally get `lock_acquire`, `lock_heartbeat`,
+`lock_release`, `lock_check` tools over the same store; `attempt_id` is a
+capability returned only to the acquirer and must never be put in signals,
+refs or logs. Fail closed: if the gateway/internal API is unreachable,
+the seat does not start the work. Semantics: [api.md](api.md#work-locks-single-issuer).
 
 ## Unauthenticated wake flag (opt-in per seat)
 A seat whose runtime cannot give credentials to a polling hook script can still be woken promptly: `--flag-seat <client>` (repeatable, deployment config only) exposes `GET /v1/flag/<client>` without authentication, returning only `{"seq": <int>}` — the latest signal seq visible to `ext:<client>`. No content, sender, type, or counts are exposed, query parameters are refused (404), unconfigured seats are 404, reads share one 30/min budget (429), and results are cached 5 s. The existence and timing of signals for a configured seat are public by design; enable it only where that is acceptable. The hook polls the flag (about once a minute), and on an increased seq wakes the agent, which then fetches and acks through the authenticated signal API as usual. All other endpoints keep requiring authentication.

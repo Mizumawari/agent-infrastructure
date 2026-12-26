@@ -4,7 +4,7 @@ All requests need `Authorization: Bearer <token>`. JSON bodies (≤32 KiB). Sing
 ## Tokens and scopes
 - Admin token: `INFRA_ADMIN_TOKEN` env of the server (all scopes). The legacy name `INFRA_TOKEN` is still read when `INFRA_ADMIN_TOKEN` is unset, with a warning; clients read `INFRA_TOKEN`, so keeping the admin token under that name lets an agent started from the server's environment act as admin.
 - Agent tokens: `infra.py token create NAME --scopes read,work [--kinds research,backtest]`. Shown once; only a SHA-256 is stored. `token list`, `token revoke NAME`.
-- Scopes: `read` (status, jobs, events), `heartbeat`, `submit` (submit, cancel own jobs), `work` (claim, renew, finish), `signal` (publish signals), `subscribe` (read signals, ack cursor), `proxy` (gateway delegation only, see below), `admin`. Publishing and subscribing are separate scopes so a seat can be receive-only; `read` is not reused because it exposes status/jobs a subscriber has no need to see. Token names `topic`, `topic:*`, `ext` and `ext:*` are reserved (`ext:` is the external-seat namespace below).
+- Scopes: `read` (status, jobs, events), `heartbeat`, `submit` (submit, cancel own jobs), `work` (claim, renew, finish), `signal` (publish signals), `subscribe` (read signals, ack cursor), `lock` (work locks), `proxy` (gateway delegation only, see below), `admin`. Publishing and subscribing are separate scopes so a seat can be receive-only; `read` is not reused because it exposes status/jobs a subscriber has no need to see. Token names `topic`, `topic:*`, `ext` and `ext:*` are reserved (`ext:` is the external-seat namespace below).
 - Identity binding: a non-admin token named `muse` may only heartbeat/claim as `muse` or `muse:<suffix>` (e.g. `muse:w1`). `--kinds` limits which job kinds it may submit/claim.
 
 | Code | Meaning |
@@ -53,6 +53,47 @@ Workers must use idempotent operations and re-check authorization of `ref`. No e
 
 Types: `service.registered`, `service.stale`, `service.recovered` (`gap_s`), `service.missing`, `service.active` / `service.paused` / `service.retired` (desired-state changes), `job.failed` (terminal). Every stale is followed by at most one recovered; `dedup_key` is unique, so replays are safe. A stale service is not proof of downtime.
 
+## Work locks (single issuer)
+Atomic duplicate-delegation guard for seat-to-seat work handoffs. One
+canonical key (`target`+`action`+`scope`, aliases normalised in
+`agentinfra/locks.py`) has exactly one holder; acquire is decided in one
+`BEGIN IMMEDIATE` transaction, never check-then-acquire. This is a
+mechanical guard only: it does not prove seat identity beyond the
+authenticated token/client, nor that the work is correct, and it is not
+for owner-gate exclusivity (funds/LIVE). Relay trial restart is a separate
+owner decision; deploying this does not restart it.
+
+- `POST /v1/locks/acquire` (scope `lock`) `{target, action, scope?, repo?, worker?, ttl_s=10800, grace_s=3600, request_id?}`
+  → `{acquired, holder, worker, fencing, attempt_id?, expires_at, ...}`.
+  `acquired:false` means another seat holds it: stop before starting.
+  `request_id` is the response-loss idempotency key: same seat + same
+  `request_id` returns the same attempt (`duplicate:true`); another seat
+  reusing it is 409. `worker` names the real worker when the issuer holds
+  the lock for an issuer-mediated seat (holder stays the issuer until
+  receipt is confirmed; one `attempt_id` joins acquire→launch→receipt→release).
+- `POST /v1/locks/heartbeat` `{target, action, scope?, repo?, attempt_id, fencing, state?: running|waiting}`
+  extends expiry. Approval waits and long runs heartbeat with
+  `state:"waiting"`. Reclaim is never TTL-only: a lock is reclaimable only
+  after `expires_at + grace_s` with no heartbeat since expiry.
+- `POST /v1/locks/release` `{target, action, scope?, repo?, attempt_id, fencing}`
+  — holder + attempt + fencing must all match; other seats and stale
+  holders get 409. Fencing increases monotonically per key and survives
+  release, so an old holder's completion cannot close a new attempt.
+- `POST /v1/locks/check` → holder/fencing/expiry and
+  `forgotten_release_candidate` when held past expiry; never exposes
+  `attempt_id`, and a check never grants the right to start.
+- `POST /v1/locks/events` → append-only acquire/rejected/reclaimed/
+  heartbeat/released log for the key (countable after the fact).
+- Issuance routes (audit M4): every handoff route must either acquire
+  through here first — connection assignment, signals, cron, PR comments,
+  bundle re-posts — or stay outside the relay scope. An optional lock that
+  a route can bypass is not a single issuer.
+- Direct handoff seats are only those that can authenticate here, check
+  before starting and stop, heartbeat, and release under a unique name
+  (`agentinfra/locks.py` `DIRECT_SEATS`, added only after a measured
+  round-trip). Everyone else stays issuer-mediated; quarantine seats are
+  never included and receive none of this.
+
 ## Signals (notification layer)
 A signal says "something changed, look here". It carries a reference and a hash, never the artefact, data or secrets. Delivery is at least once; `seq` gives a total order, causal order is not guaranteed (verify the referenced artefact by `sha256`). The job queue and event feed are unchanged; signals are an additional table and cannot stop them.
 
@@ -82,7 +123,7 @@ A signal says "something changed, look here". It carries a reference and a hash,
 - CLI: `client.py signal --event-id E --type T --ref R [--to X (repeat for several; all alone) --sha256 --summary --caused-by --ttl --requested-action --context-ref --deadline]`; `client.py signals --cursor-file F [--wait 25]` (one round, prints new signals as JSON lines, no output when idle); `client.py ack --seq N [--consumer C]`; `client.py cursors`. Library: `Client.publish/signals/ack/cursors`, `consume_signals(client, handle, cursor_file)` persists the cursor and handled `event_id`s after every signal (a failing `handle` repeats only the one in flight). Runs sharing a cursor file are mutually exclusive via a non-blocking lock on `<cursor_file>.lock` (`fcntl.flock`, `msvcrt` on Windows; released if the process dies): a run that finds it held returns 0 immediately, without waiting, so cron ticks do not pile up behind a long `handle` and no signal is handled twice. The cursor is written through a pid-specific `.tmp`. `Client.signals(wait=w)` raises its socket timeout to `max(timeout, w+10)`, so a long poll no longer outlives the default 10 s timeout.
 
 ### External access (via Gateway)
-External seats reach `POST/GET /v1/signals` and `POST /v1/signals/ack` only through the HTTPS gateway (8766; [external-gateway.md](external-gateway.md)). It authenticates the client, applies tighter limits (body 1 KiB, 10 publishes/min, `wait` ≤ 10 s, `limit` ≤ 100, no `consumer`) and forwards with a token whose scopes are exactly `proxy`, plus `X-Infra-Act-As: ext:<client>` and `X-Infra-Act-Scopes: signal,subscribe` (subset). The internal API accepts these headers only from such a token, only on `/v1/signals` and `/v1/signals/ack`, delegating only `signal`/`subscribe` to an external seat `ext:<client>` (lowercase name; any other seat name, bare or internal, is 403); anything else is 403 (400 for an undelegable scope). `proxy` cannot be combined with other scopes, and an unheaded proxy token has no rights. `from` spoofing remains 403. Internal seats and gateway clients cannot collide: an external client `dot` is the seat `ext:dot`, internal tokens cannot be named `ext` or `ext:*`, and visibility matches the seat prefix exactly (case-sensitive; `Muse:x` is not `muse:x`).
+External seats reach `POST/GET /v1/signals` and `POST /v1/signals/ack` only through the HTTPS gateway (8766; [external-gateway.md](external-gateway.md)). It authenticates the client, applies tighter limits (body 1 KiB, 10 publishes/min, `wait` ≤ 10 s, `limit` ≤ 100, no `consumer`) and forwards with a token whose scopes are exactly `proxy`, plus `X-Infra-Act-As: ext:<client>` and `X-Infra-Act-Scopes: signal,subscribe` (subset). The internal API accepts these headers only from such a token, only on `/v1/signals`, `/v1/signals/ack` and `/v1/locks/*`, delegating only `signal`/`subscribe`/`lock` to an external seat `ext:<client>` (lowercase name; any other seat name, bare or internal, is 403); anything else is 403 (400 for an undelegable scope). `proxy` cannot be combined with other scopes, and an unheaded proxy token has no rights. `from` spoofing remains 403. Internal seats and gateway clients cannot collide: an external client `dot` is the seat `ext:dot`, internal tokens cannot be named `ext` or `ext:*`, and visibility matches the seat prefix exactly (case-sensitive; `Muse:x` is not `muse:x`).
 
 Seat reachability (confirmed): dot = Gateway HTTPS direct; Grok = tailnet direct; VM seats (Muse, Claude, Codex) = direct; **Gemini = via the mail adapter only**. Gemini cannot use the signal API directly: measured on the VM, external traffic is blocked, DNS fails, there is no secret storage, POST is impossible and long-polling is impossible. So signals addressed to Gemini reach it only through the mail adapter, and no per-seat token is issued to Gemini. Measured via that route (evt-20261214-dot-001): the mail arrived and the seat started in about 10 s and delivered in about 64 s.
 

@@ -88,7 +88,9 @@ def load_clients(path):
             raise ValueError("invalid jev permission")
         if type(cfg.get("mcp", False)) is not bool:
             raise ValueError("invalid mcp permission")
-        if not set(cfg) <= {"sha256", "exports", "signals", "jev", "mcp"}:
+        if type(cfg.get("locks", False)) is not bool:
+            raise ValueError("invalid locks permission")
+        if not set(cfg) <= {"sha256", "exports", "signals", "jev", "mcp", "locks"}:
             raise ValueError("unknown client field")
         seen.add(digest)
     return data
@@ -259,6 +261,7 @@ class Gateway(ThreadingHTTPServer):
         self.internal_url = internal_url.rstrip("/") if internal_url and proxy_token else None
         self.proxy_token = proxy_token
         self.signal_rates = RateLimiter(signal_rpm, clock)
+        self.lock_rates = RateLimiter(60, clock)
         self.flag_seats = frozenset(flag_seats)
         self.flag_rates = RateLimiter(flag_rpm, clock)
         self.flag_cache = {}    # seat -> (monotonic expiry, seq)
@@ -449,6 +452,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self.respond(405, {"error": "method_not_allowed"}, auth[1], "signals")
                 ack = self.path.split("?", 1)[0] == "/v1/signals/ack"
                 return self._signals(auth[0][auth[1]], auth[1], "POST", ack=ack)
+            if self.path.split("?", 1)[0].startswith("/v1/locks/"):
+                auth = self._auth()
+                if auth is None:
+                    return
+                if self.command != "POST":
+                    return self.respond(405, {"error": "method_not_allowed"}, auth[1], "locks")
+                return self._locks(auth[0][auth[1]], auth[1],
+                                   self.path.split("?", 1)[0].removeprefix("/v1/locks/"))
             if self.path.split("?", 1)[0] == "/v1/jev/evaluate":
                 auth = self._auth()
                 if auth is None:
@@ -547,6 +558,46 @@ class Handler(BaseHTTPRequestHandler):
         return self._upstream("POST", "/ack" if ack else "", None, data, name,
                               self._signal_scopes(cfg, ack), 5)
 
+    def _lock_post(self, cfg, name, op, body):
+        if cfg.get("locks") is not True:
+            return 403, {"error": "forbidden"}
+        if not self.server.internal_url:
+            return 503, {"error": "locks_unavailable"}
+        if op not in ("acquire", "heartbeat", "release", "check", "events"):
+            return 404, {"error": "not_found"}
+        try:
+            data = json.dumps(body, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
+        except (ValueError, UnicodeEncodeError, RecursionError):
+            return 400, {"error": "invalid_request"}
+        if len(data) > SIGNAL_MAX_BODY:
+            return 413, {"error": "too_large"}
+        if op == "acquire" and not self.server.lock_rates.permit(name):
+            return 429, {"error": "rate_limited"}
+        return self._upstream("POST", "/" + op, None, data, name, "lock", 5, base="/v1/locks")
+
+    def _locks(self, cfg, name, op):
+        if cfg.get("locks") is not True:
+            return self.respond(403, {"error": "forbidden"}, name, "locks")
+        if self.headers.get("Transfer-Encoding"):
+            return self.respond(400, {"error": "invalid_request"}, name, "locks")
+        try:
+            size = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return self.respond(400, {"error": "invalid_request"}, name, "locks")
+        if size > SIGNAL_MAX_BODY:
+            return self.respond(413, {"error": "too_large"}, name, "locks")
+        if size < 1:
+            return self.respond(400, {"error": "invalid_request"}, name, "locks")
+        try:
+            body = json.loads(self.rfile.read(size), parse_constant=_no_constants,
+                              object_pairs_hook=_unique_pairs)
+            if not isinstance(body, dict):
+                raise ValueError("object expected")
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return self.respond(400, {"error": "invalid_request"}, name, "locks")
+        code, out = self._lock_post(cfg, name, op, body)
+        return self.respond(code, out, name, "locks")
+
     def _signals(self, cfg, name, method, ack=False):
         """External signal API: authorize here, validate, then proxy to the internal API."""
         perm = cfg.get("signals", {})
@@ -636,6 +687,43 @@ class Handler(BaseHTTPRequestHandler):
                                          "deadline": {"type": "string"}}}}},
                  "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True,
                                  "openWorldHint": False}})
+        if cfg.get("locks"):
+            lock_props = {"target": {"type": "string"}, "action": {"type": "string"},
+                          "scope": {"type": "string"}, "repo": {"type": "string"}}
+            tools += [
+                {"name": "lock_acquire", "title": "Acquire work lock",
+                 "description": "Atomically acquire the single-issuer lock for target+action+scope. acquired=false means another seat holds it: stop before starting. Keep attempt_id+fencing for heartbeat/release.",
+                 "inputSchema": {"type": "object", "additionalProperties": False,
+                                 "required": ["target", "action"],
+                                 "properties": dict(lock_props, worker={"type": "string"},
+                                                    ttl_s={"type": "integer", "minimum": 10}, request_id={"type": "string"},
+                                                    grace_s={"type": "integer", "minimum": 0})},
+                 "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False,
+                                 "openWorldHint": False}},
+                {"name": "lock_heartbeat", "title": "Heartbeat work lock",
+                 "description": "Extend a held lock; state=waiting for approval/long runs so reclaim does not fire on TTL alone.",
+                 "inputSchema": {"type": "object", "additionalProperties": False,
+                                 "required": ["target", "action", "attempt_id", "fencing"],
+                                 "properties": dict(lock_props, attempt_id={"type": "string"},
+                                                    fencing={"type": "integer"},
+                                                    state={"type": "string", "enum": ["running", "waiting"]})},
+                 "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True,
+                                 "openWorldHint": False}},
+                {"name": "lock_release", "title": "Release work lock",
+                 "description": "Release only with the holder attempt_id+fencing from lock_acquire.",
+                 "inputSchema": {"type": "object", "additionalProperties": False,
+                                 "required": ["target", "action", "attempt_id", "fencing"],
+                                 "properties": dict(lock_props, attempt_id={"type": "string"},
+                                                    fencing={"type": "integer"})},
+                 "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True,
+                                 "openWorldHint": False}},
+                {"name": "lock_check", "title": "Check work lock",
+                 "description": "Read holder/fencing/expiry without the attempt capability. A check never grants the right to start; only lock_acquire does.",
+                 "inputSchema": {"type": "object", "additionalProperties": False,
+                                 "required": ["target", "action"], "properties": lock_props},
+                 "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True,
+                                 "openWorldHint": False}},
+            ]
         if cfg.get("exports"):
             tools.append(
                 {"name": "snapshot_get", "title": "Get approved snapshot",
@@ -684,6 +772,12 @@ class Handler(BaseHTTPRequestHandler):
             if not {"event_id", "type", "ref"} <= set(body) <= MCP_SIGNAL_FIELDS:
                 raise ValueError("signal fields")
             return self._signal_post(cfg, name, body)
+        if tool in ("lock_acquire", "lock_heartbeat", "lock_release", "lock_check"):
+            allowed = {"target", "action", "scope", "repo", "worker", "ttl_s", "grace_s",
+                       "attempt_id", "fencing", "state", "request_id"}
+            if not set(args) <= allowed:
+                raise ValueError("arguments")
+            return self._lock_post(cfg, name, tool.removeprefix("lock_"), args)
         if tool == "snapshot_get":
             if set(args) != {"name"} or args["name"] not in EXPORTS:
                 raise ValueError("arguments")
@@ -787,9 +881,9 @@ class Handler(BaseHTTPRequestHandler):
                 "isError": code != 200})
         return self._mcp_error(request_id, -32601, "Method not found")
 
-    def _upstream(self, method, suffix, query, data, name, scopes, timeout):
+    def _upstream(self, method, suffix, query, data, name, scopes, timeout, base="/v1/signals"):
         """One proxied call. The seat is ext:<authenticated client name>, never client input."""
-        url = self.server.internal_url + "/v1/signals" + suffix + ("?" + urlencode(query) if query else "")
+        url = self.server.internal_url + base + suffix + ("?" + urlencode(query) if query else "")
         headers = {"Authorization": "Bearer " + self.server.proxy_token, "X-Infra-Act-As": SIGNAL_SEAT + name,
                    "X-Infra-Act-Scopes": scopes}
         if data is not None:

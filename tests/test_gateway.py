@@ -679,6 +679,29 @@ class SignalsHTTP(unittest.TestCase):
             self.assertEqual(self.ext("hello", body=raw)[0], 400)
 
 
+    def test_locks_via_gateway_and_mcp_single_winner(self):
+        import concurrent.futures
+        for who in ("hello", "dot"):
+            self.gw.clients[who]["locks"] = True
+        # No locks permission -> 403, upstream identity is ext:<client> only.
+        self.assertEqual(self.ext("reader", "/v1/locks/acquire",
+                                  {"target": "bot-workspace#85", "action": "確認"})[0], 403)
+        def go(who):
+            return self.ext(who, "/v1/locks/acquire",
+                            {"target": "PR85", "action": "verify", "repo": "bot-workspace",
+                             "request_id": f"req-{who}"})[1]["acquired"]
+        with concurrent.futures.ThreadPoolExecutor(2) as ex:
+            results = list(ex.map(go, ["hello", "dot"]))
+        self.assertEqual(results.count(True), 1)
+        self.assertEqual(results.count(False), 1)
+        # MCP tools appear only with locks permission and share the same store.
+        code, out = self.mcp(method="tools/list")
+        names = [t["name"] for t in out["result"]["tools"]]
+        self.assertIn("lock_acquire", names)
+        result = self.mcp_tool("lock_check", {"target": "bot-workspace#85", "action": "確認"})
+        self.assertTrue(result["structuredContent"]["held"])
+        self.assertNotIn("attempt_id", result["structuredContent"])
+
 
 if __name__ == "__main__":
     unittest.main()

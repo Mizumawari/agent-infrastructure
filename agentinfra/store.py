@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from . import locks as lk
 from . import signals as sg
 
 SCHEMA_VERSION = 3
@@ -25,8 +26,8 @@ MAX_SERVICES = 10_000
 MAX_JOBS = 100_000
 TERMINAL = ("done", "failed", "cancelled")
 JOB_STATES = ("queued", "leased") + TERMINAL
-SCOPES = ("read", "heartbeat", "submit", "work", "signal", "subscribe", "proxy", "admin")
-DELEGABLE = frozenset({"signal", "subscribe"})  # the only scopes a proxy token may lend to a seat
+SCOPES = ("read", "heartbeat", "submit", "work", "signal", "subscribe", "lock", "proxy", "admin")
+DELEGABLE = frozenset({"signal", "subscribe", "lock"})  # the only scopes a proxy token may lend to a seat
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS services(
@@ -66,6 +67,15 @@ CREATE TABLE IF NOT EXISTS signal_blocked(
  reason TEXT NOT NULL, event_id TEXT);
 CREATE TABLE IF NOT EXISTS signal_cursors(
  consumer TEXT PRIMARY KEY, seq INTEGER NOT NULL, updated REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS work_locks(
+ key TEXT PRIMARY KEY, target TEXT NOT NULL, action TEXT NOT NULL, scope TEXT NOT NULL,
+ holder TEXT NOT NULL, worker TEXT, attempt_id TEXT NOT NULL, fencing INTEGER NOT NULL,
+ state TEXT NOT NULL, request_id TEXT, acquired_at REAL NOT NULL, heartbeat_at REAL NOT NULL,
+ expires_at REAL NOT NULL, ttl REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS work_lock_events(
+ seq INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, key TEXT NOT NULL,
+ event TEXT NOT NULL, actor TEXT NOT NULL, fencing INTEGER, attempt_id TEXT, detail TEXT);
+CREATE INDEX IF NOT EXISTS work_lock_events_key ON work_lock_events(key,seq);
 CREATE TABLE IF NOT EXISTS tokens(
  name TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
  kinds TEXT, created REAL NOT NULL, revoked REAL);
@@ -511,6 +521,141 @@ class Store:
         events = [{"schema": 1, "seq": r["seq"], "at": r["at"], "type": r["type"], "subject": r["subject"],
                    "dedup_key": r["dedup"], "data": json.loads(r["data"])} for r in rows]
         return {"events": events, "next_after": events[-1]["seq"] if events else after}
+
+
+    # -- work locks (single issuer) --
+    @staticmethod
+    def _lock_event(db, now, key, event, actor, fencing=None, attempt_id=None, detail=None):
+        db.execute("INSERT INTO work_lock_events(at,key,event,actor,fencing,attempt_id,detail) VALUES(?,?,?,?,?,?,?)",
+                   (now, key, event, actor, fencing, attempt_id, detail))
+
+    @staticmethod
+    def _lock_view(row, include_attempt=False):
+        if row is None:
+            return {"held": False}
+        out = {"held": row["state"] == "held", "target": row["target"], "action": row["action"],
+               "scope": row["scope"], "holder": row["holder"], "worker": row["worker"],
+               "fencing": row["fencing"], "state": row["state"],
+               "acquired_at": row["acquired_at"], "heartbeat_at": row["heartbeat_at"],
+               "expires_at": row["expires_at"]}
+        if include_attempt:
+            out["attempt_id"] = row["attempt_id"]
+        return out
+
+    def _lock_key(self, b):
+        if not set(b) <= {"target", "action", "scope", "repo", "worker", "ttl_s", "grace_s",
+                          "attempt_id", "fencing", "state", "request_id"}:
+            raise ValueError("unknown field")
+        target = lk.canonical_target(b["target"], b.get("repo"))
+        action = lk.canonical_action(b["action"])
+        scope = lk.canonical_scope(b.get("scope", ""))
+        return "\0".join((target, action, scope)), target, action, scope
+
+    def lock_acquire(self, b, p=ADMIN, now=None):
+        """Atomic acquire: one BEGIN IMMEDIATE transaction decides the winner.
+
+        Reclaim is never TTL-only: the old holder must be past expires_at
+        plus grace with no heartbeat since expiry (M3). Fencing increases
+        monotonically per key and survives release (M1).
+        """
+        require(p, "lock")
+        b = obj(b)
+        key, target, action, scope = self._lock_key(b)
+        worker = b.get("worker")
+        if worker is not None:
+            worker = lk._clean(worker, "worker", 100)
+        ttl = bounded(b.get("ttl_s", 10800), 10, 7 * 86400)
+        grace = bounded(b.get("grace_s", 3600), 0, 7 * 86400)
+        now = time.time() if now is None else now
+        attempt_id = secrets.token_hex(16)
+        request_id = b.get("request_id")
+        if request_id is not None:
+            request_id = ident(request_id)
+        with self.tx() as db:
+            row = db.execute("SELECT * FROM work_locks WHERE key=?", (key,)).fetchone()
+            if row and row["state"] == "held" and request_id and row["request_id"] == request_id:
+                if row["holder"] != p.name:
+                    raise Conflict("request_id unavailable")
+                # Response-loss retry: same seat + request_id returns the same attempt.
+                return dict(self._lock_view(row, include_attempt=True), acquired=True, duplicate=True)
+            if row and row["state"] == "held":
+                reclaimable = now > row["expires_at"] + grace and row["heartbeat_at"] <= row["expires_at"]
+                if not reclaimable:
+                    self._lock_event(db, now, key, "rejected", p.name, row["fencing"], None, "held")
+                    return dict(self._lock_view(row), acquired=False)
+                self._lock_event(db, now, key, "reclaimed", p.name, row["fencing"], row["attempt_id"],
+                                 f"from {row['holder']}")
+            fencing = (row["fencing"] + 1) if row else 1
+            db.execute("""INSERT INTO work_locks(key,target,action,scope,holder,worker,attempt_id,fencing,
+                state,request_id,acquired_at,heartbeat_at,expires_at,ttl) VALUES(?,?,?,?,?,?,?,?, 'held',?,?,?,?,?)
+                ON CONFLICT(key) DO UPDATE SET holder=excluded.holder,worker=excluded.worker,
+                attempt_id=excluded.attempt_id,fencing=excluded.fencing,state='held',request_id=excluded.request_id,
+                acquired_at=excluded.acquired_at,heartbeat_at=excluded.heartbeat_at,
+                expires_at=excluded.expires_at,ttl=excluded.ttl""",
+                       (key, target, action, scope, p.name, worker, attempt_id, fencing,
+                        request_id, now, now, now + ttl, ttl))
+            self._lock_event(db, now, key, "acquired", p.name, fencing, attempt_id, worker)
+            row = db.execute("SELECT * FROM work_locks WHERE key=?", (key,)).fetchone()
+            return dict(self._lock_view(row, include_attempt=True), acquired=True)
+
+    def _lock_owned(self, db, b, p):
+        key, *_ = self._lock_key(b)
+        row = db.execute("SELECT * FROM work_locks WHERE key=?", (key,)).fetchone()
+        attempt = b.get("attempt_id")
+        fencing = b.get("fencing")
+        if (not row or row["state"] != "held" or row["holder"] != p.name
+                or not isinstance(attempt, str) or not hmac.compare_digest(row["attempt_id"], attempt)
+                or fencing != row["fencing"]):
+            raise Conflict("lock not owned by this attempt")
+        return key, row
+
+    def lock_heartbeat(self, b, p=ADMIN, now=None):
+        require(p, "lock")
+        b = obj(b)
+        state = b.get("state", "running")
+        if state not in ("running", "waiting"):
+            raise ValueError("invalid lock state")
+        now = time.time() if now is None else now
+        with self.tx() as db:
+            key, row = self._lock_owned(db, b, p)
+            db.execute("UPDATE work_locks SET heartbeat_at=?,expires_at=? WHERE key=?",
+                       (now, now + row["ttl"], key))
+            self._lock_event(db, now, key, "heartbeat", p.name, row["fencing"], row["attempt_id"], state)
+            row = db.execute("SELECT * FROM work_locks WHERE key=?", (key,)).fetchone()
+            return dict(self._lock_view(row, include_attempt=True), acquired=True)
+
+    def lock_release(self, b, p=ADMIN, now=None):
+        require(p, "lock")
+        b = obj(b)
+        now = time.time() if now is None else now
+        with self.tx() as db:
+            key, row = self._lock_owned(db, b, p)
+            db.execute("UPDATE work_locks SET state='free' WHERE key=?", (key,))
+            self._lock_event(db, now, key, "released", p.name, row["fencing"], row["attempt_id"])
+            row = db.execute("SELECT * FROM work_locks WHERE key=?", (key,)).fetchone()
+            return dict(self._lock_view(row), released=True)
+
+    def lock_check(self, b, p=ADMIN, now=None):
+        require(p, "lock")
+        b = obj(b)
+        key, *_ = self._lock_key(b)
+        now = time.time() if now is None else now
+        with self.tx(write=False) as db:
+            row = db.execute("SELECT * FROM work_locks WHERE key=?", (key,)).fetchone()
+        out = self._lock_view(row)
+        if row and row["state"] == "held":
+            out["stale"] = now > row["expires_at"]
+            out["forgotten_release_candidate"] = bool(out["stale"])
+        return out
+
+    def lock_events(self, b, p=ADMIN):
+        require(p, "lock")
+        b = obj(b)
+        key, *_ = self._lock_key(b)
+        with self.tx(write=False) as db:
+            rows = db.execute("SELECT seq,at,event,actor,fencing,detail FROM work_lock_events "
+                              "WHERE key=? ORDER BY seq", (key,)).fetchall()
+        return {"events": [dict(r) for r in rows]}
 
     # -- signals --
     @staticmethod

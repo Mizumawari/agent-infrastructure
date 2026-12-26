@@ -132,7 +132,10 @@ class Handler(BaseHTTPRequestHandler):
             routes = {"/v1/heartbeat": s.heartbeat, "/v1/jobs": s.submit, "/v1/claim": s.claim,
                       "/v1/renew": s.renew, "/v1/finish": s.finish, "/v1/cancel": s.cancel,
                       "/v1/desired": s.set_desired,
-                      "/v1/signals": s.publish, "/v1/signals/ack": s.ack}
+                      "/v1/signals": s.publish, "/v1/signals/ack": s.ack,
+                      "/v1/locks/acquire": s.lock_acquire, "/v1/locks/heartbeat": s.lock_heartbeat,
+                      "/v1/locks/release": s.lock_release, "/v1/locks/check": s.lock_check,
+                      "/v1/locks/events": s.lock_events}
             if path in routes:
                 fn = routes[path]
                 return path, lambda: fn(self._body(), p)
@@ -156,7 +159,8 @@ class Handler(BaseHTTPRequestHandler):
             url = urlsplit(self.path)
             act_as = self.headers.get("X-Infra-Act-As")
             if act_as is not None:
-                if url.path not in ("/v1/signals", "/v1/signals/ack"):  # delegation reaches signals + ack only
+                if url.path not in ("/v1/signals", "/v1/signals/ack", "/v1/locks/acquire", "/v1/locks/heartbeat",
+                                   "/v1/locks/release", "/v1/locks/check", "/v1/locks/events"):
                     raise Forbidden("delegation not allowed here")
                 p = delegate(p, act_as, self.headers.get("X-Infra-Act-Scopes", ""))
                 principal += ">" + p.name
