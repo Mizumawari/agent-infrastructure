@@ -52,6 +52,14 @@ FLAG_RPM = 30                   # flag reads per minute, one shared bucket
 FLAG_CACHE_S = 5                # upstream results are cached this long
 FLAG_MAX_PAGES = 20             # upstream pages scanned per flag read
 
+# Stateless Streamable HTTP MCP facade over the same external-seat permissions.
+# It exposes no capability beyond signals/exports; the bearer token identifies
+# the client and therefore the ext:<client> seat.
+MCP_MAX_BODY = 16 * 1024
+MCP_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+MCP_SIGNAL_FIELDS = {"event_id", "type", "ref", "to", "sha256", "summary", "caused_by",
+                     "ttl_s", "requested_action", "context_ref", "deadline"}
+
 
 def _no_constants(x):
     raise ValueError("nonfinite")
@@ -77,6 +85,10 @@ def load_clients(path):
             raise ValueError("reserved client name")
         if type(cfg.get("jev", False)) is not bool:
             raise ValueError("invalid jev permission")
+        if type(cfg.get("mcp", False)) is not bool:
+            raise ValueError("invalid mcp permission")
+        if not set(cfg) <= {"sha256", "exports", "signals", "jev", "mcp"}:
+            raise ValueError("unknown client field")
         seen.add(digest)
     return data
 
@@ -297,6 +309,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def respond_empty(self, code, client="-", export="-"):
+        print(json.dumps({"at": round(time.time(), 3), "client": client, "export": export, "code": code}), flush=True)
+        self.send_response(code)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _access_ok(self):
         if not self.server.require_access:
             return True
@@ -360,6 +382,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(200, {"exports": clients[name]["exports"]}, name)
         if path == "/v1/signals":
             return self._signals(clients[name], name, "GET")
+        if path == "/mcp":
+            return self.respond(405, {"error": "method_not_allowed"}, name, "mcp")
         prefix = "/v1/exports/"
         export = path[len(prefix):] if path.startswith(prefix) else ""
         if export not in EXPORTS:
@@ -378,6 +402,13 @@ class Handler(BaseHTTPRequestHandler):
         if not self.server.slots.acquire(blocking=False):
             return self.respond(503, {"error": "busy"})
         try:
+            if self.path.split("?", 1)[0] == "/mcp":
+                auth = self._auth()
+                if auth is None:
+                    return
+                if self.command != "POST":
+                    return self.respond(405, {"error": "method_not_allowed"}, auth[1], "mcp")
+                return self._mcp(auth[0][auth[1]], auth[1])
             if self.path.split("?", 1)[0] in ("/v1/signals", "/v1/signals/ack"):
                 auth = self._auth()
                 if auth is None:
@@ -444,6 +475,46 @@ class Handler(BaseHTTPRequestHandler):
             self.server.flag_cache[seat] = (time.monotonic() + FLAG_CACHE_S, seq)
         return self.respond(200, {"seq": seq}, "-", "flag")
 
+    def _signal_scopes(self, cfg, ack=False):
+        perm = cfg.get("signals", {})
+        return "subscribe" if ack else ",".join(
+            s for s, k in (("signal", "publish"), ("subscribe", "subscribe")) if perm.get(k))
+
+    def _signal_poll(self, cfg, name, query):
+        if not cfg.get("signals", {}).get("subscribe"):
+            return 403, {"error": "forbidden"}
+        if not self.server.internal_url:
+            return 503, {"error": "signals_unavailable"}
+        query = dict(query)
+        held = False
+        if query.get("wait"):
+            held = self.server.pollers.acquire(blocking=False)
+            if not held:
+                query["wait"] = 0  # degrade to an immediate answer rather than pile up waiters
+        try:
+            return self._upstream("GET", "", query, None, name, self._signal_scopes(cfg),
+                                  query.get("wait", 0) + 5)
+        finally:
+            if held:
+                self.server.pollers.release()
+
+    def _signal_post(self, cfg, name, body, ack=False, rate=True):
+        perm = cfg.get("signals", {})
+        if not perm.get("subscribe" if ack else "publish"):
+            return 403, {"error": "forbidden"}
+        if not self.server.internal_url:
+            return 503, {"error": "signals_unavailable"}
+        try:
+            data = json.dumps(body, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
+        except (ValueError, UnicodeEncodeError, RecursionError):
+            return 400, {"error": "invalid_request"}
+        if len(data) > SIGNAL_MAX_BODY:
+            return 413, {"error": "too_large"}
+        if rate and not ack and not self.server.signal_rates.permit(name):
+            return 429, {"error": "rate_limited"}
+        return self._upstream("POST", "/ack" if ack else "", None, data, name,
+                              self._signal_scopes(cfg, ack), 5)
+
     def _signals(self, cfg, name, method, ack=False):
         """External signal API: authorize here, validate, then proxy to the internal API."""
         perm = cfg.get("signals", {})
@@ -452,8 +523,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(403, {"error": "forbidden"}, name, "signals")
         if not self.server.internal_url:
             return self.respond(503, {"error": "signals_unavailable"}, name, "signals")
-        scopes = "subscribe" if ack else ",".join(
-            s for s, k in (("signal", "publish"), ("subscribe", "subscribe")) if perm.get(k))
         if method == "POST":
             if self.headers.get("Transfer-Encoding"):
                 return self.respond(400, {"error": "invalid_request"}, name, "signals")
@@ -480,27 +549,211 @@ class Handler(BaseHTTPRequestHandler):
                     seq = body.get("seq")
                     if set(body) != {"seq"} or not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
                         raise ValueError("ack body must be {seq: int >= 0}")
-                data = json.dumps(body, allow_nan=False).encode()
             except (ValueError, UnicodeDecodeError, RecursionError):
                 return self.respond(400, {"error": "invalid_request"}, name, "signals")
-            code, out = self._upstream("POST", "/ack" if ack else "", None, data, name, scopes, 5)
+            code, out = self._signal_post(cfg, name, body, ack, rate=False)
             return self.respond(code, out, name, "signals")
         try:
             query = signal_query(_unique_pairs(parse_qsl(urlsplit(self.path).query, keep_blank_values=True)),
                                  SIGNAL_SEAT + name)
         except ValueError:
             return self.respond(400, {"error": "invalid_request"}, name, "signals")
-        held = False
-        if query.get("wait"):
-            held = self.server.pollers.acquire(blocking=False)
-            if not held:
-                query["wait"] = 0  # degrade to an immediate answer rather than pile up waiters
-        try:
-            code, out = self._upstream("GET", "", query, None, name, scopes, query.get("wait", 0) + 5)
-        finally:
-            if held:
-                self.server.pollers.release()
+        code, out = self._signal_poll(cfg, name, query)
         return self.respond(code, out, name, "signals")
+
+    @staticmethod
+    def _mcp_tools(cfg):
+        perm = cfg.get("signals", {})
+        tools = []
+        if perm.get("subscribe"):
+            tools += [
+                {"name": "inbox_poll", "title": "Poll signal inbox",
+                 "description": "Read signals addressed to this external seat. Omit after to use the server-side ack cursor. Signals are pointers; read the referenced canonical material before acting.",
+                 "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
+                     "after": {"type": "integer", "minimum": 0},
+                     "wait": {"type": "integer", "minimum": 0, "maximum": SIGNAL_MAX_WAIT, "default": 0},
+                     "limit": {"type": "integer", "minimum": 1, "maximum": SIGNAL_MAX_LIMIT, "default": 20}}},
+                 "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True,
+                                 "openWorldHint": False}},
+                {"name": "inbox_ack", "title": "Acknowledge processed signals",
+                 "description": "Advance this seat's server-side cursor after triaging/processing signals up to seq. Ack is not a completion report; emit a separate result signal when work finishes or fails.",
+                 "inputSchema": {"type": "object", "additionalProperties": False, "required": ["seq"],
+                                 "properties": {"seq": {"type": "integer", "minimum": 0}}},
+                 "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True,
+                                 "openWorldHint": False}},
+            ]
+        if perm.get("publish"):
+            tools.append(
+                {"name": "inbox_emit", "title": "Emit a signal",
+                 "description": "Publish one small pointer signal as this external seat. Put artifacts in GitHub/Drive and reference them; never include secrets or artifact bodies.",
+                 "inputSchema": {"type": "object", "additionalProperties": False, "required": ["signal"],
+                                 "properties": {"signal": {
+                                     "type": "object", "additionalProperties": False,
+                                     "required": ["event_id", "type", "ref"],
+                                     "properties": {
+                                         "event_id": {"type": "string", "minLength": 1, "maxLength": 200},
+                                         "type": {"type": "string", "minLength": 1, "maxLength": 100},
+                                         "ref": {"type": "string", "minLength": 1, "maxLength": 500},
+                                         "to": {"type": ["string", "array"], "items": {"type": "string"}},
+                                         "sha256": {"type": "string"},
+                                         "summary": {"type": "string", "maxLength": 500},
+                                         "caused_by": {"type": "string"},
+                                         "ttl_s": {"type": "integer", "minimum": 1},
+                                         "requested_action": {"type": "string", "maxLength": 500},
+                                         "context_ref": {"type": "string", "maxLength": 500},
+                                         "deadline": {"type": "string"}}}}},
+                 "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True,
+                                 "openWorldHint": False}})
+        if cfg.get("exports"):
+            tools.append(
+                {"name": "snapshot_get", "title": "Get approved snapshot",
+                 "description": "Read one reviewed, freshness-checked export snapshot allowed for this client.",
+                 "inputSchema": {"type": "object", "additionalProperties": False, "required": ["name"],
+                                 "properties": {"name": {"type": "string", "enum": list(cfg["exports"])}}},
+                 "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True,
+                                 "openWorldHint": False}})
+        return tools
+
+    @staticmethod
+    def _mcp_result(request_id, result):
+        return 200, {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+    @staticmethod
+    def _mcp_error(request_id, code, message, http=200):
+        return http, {"jsonrpc": "2.0", "id": request_id,
+                      "error": {"code": code, "message": message}}
+
+    @staticmethod
+    def _mcp_int(args, key, default, low, high):
+        value = args.get(key, default)
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(key)
+        return value
+
+    def _mcp_call(self, cfg, name, tool, args):
+        if not isinstance(args, dict):
+            raise ValueError("arguments")
+        if tool == "inbox_poll":
+            if not set(args) <= {"after", "wait", "limit"}:
+                raise ValueError("arguments")
+            query = {"wait": self._mcp_int(args, "wait", 0, 0, SIGNAL_MAX_WAIT),
+                     "limit": self._mcp_int(args, "limit", 20, 1, SIGNAL_MAX_LIMIT)}
+            if "after" in args:
+                query["after"] = self._mcp_int(args, "after", 0, 0, 10**18)
+            return self._signal_poll(cfg, name, query)
+        if tool == "inbox_ack":
+            if set(args) != {"seq"}:
+                raise ValueError("arguments")
+            return self._signal_post(cfg, name, {"seq": self._mcp_int(args, "seq", 0, 0, 10**18)}, ack=True)
+        if tool == "inbox_emit":
+            if set(args) != {"signal"} or not isinstance(args["signal"], dict):
+                raise ValueError("arguments")
+            body = args["signal"]
+            if not {"event_id", "type", "ref"} <= set(body) <= MCP_SIGNAL_FIELDS:
+                raise ValueError("signal fields")
+            return self._signal_post(cfg, name, body)
+        if tool == "snapshot_get":
+            if set(args) != {"name"} or args["name"] not in EXPORTS:
+                raise ValueError("arguments")
+            if args["name"] not in cfg.get("exports", []):
+                return 403, {"error": "forbidden"}
+            try:
+                return 200, read_export(self.server.root, args["name"], self.server.max_age,
+                                        max_age_cap=self.server.max_age_cap)
+            except (OSError, ValueError, TypeError, OverflowError):
+                return 503, {"error": "export_unavailable"}
+        raise KeyError(tool)
+
+    def _mcp(self, cfg, name):
+        """Stateless Streamable HTTP MCP facade; same auth/permissions as REST."""
+        if cfg.get("mcp") is not True:
+            return self.respond(403, {"error": "forbidden"}, name, "mcp")
+        if self.headers.get("Origin"):
+            return self.respond(403, {"error": "origin_not_allowed"}, name, "mcp")
+        content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        accept = self.headers.get("Accept", "")
+        if content_type != "application/json" or (accept and "application/json" not in accept and "*/*" not in accept):
+            return self.respond(415, {"error": "unsupported_media_type"}, name, "mcp")
+        if self.headers.get("Transfer-Encoding"):
+            return self.respond(400, {"error": "invalid_request"}, name, "mcp")
+        try:
+            size = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return self.respond(400, {"error": "invalid_request"}, name, "mcp")
+        if size > MCP_MAX_BODY:
+            return self.respond(413, {"error": "too_large"}, name, "mcp")
+        if size < 1:
+            return self.respond(400, {"error": "invalid_request"}, name, "mcp")
+        protocol = self.headers.get("MCP-Protocol-Version")
+        if protocol is not None and protocol not in MCP_PROTOCOLS:
+            return self.respond(400, {"error": "unsupported_protocol_version"}, name, "mcp")
+        try:
+            req = json.loads(self.rfile.read(size), parse_constant=_no_constants,
+                             object_pairs_hook=_unique_pairs)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            http, payload = self._mcp_error(None, -32700, "Parse error", http=400)
+            return self.respond(http, payload, name, "mcp")
+        if isinstance(req, list) and protocol == "2025-06-18":  # batching was removed in this revision
+            http, payload = self._mcp_error(None, -32600, "Invalid Request", http=400)
+            return self.respond(http, payload, name, "mcp")
+        if isinstance(req, list):  # JSON-RPC batches (2025-03-26); bounded by MCP_MAX_BODY
+            if not req or len(req) > 20:
+                http, payload = self._mcp_error(None, -32600, "Invalid Request", http=400)
+                return self.respond(http, payload, name, "mcp")
+            replies = [reply for item in req
+                       if (reply := self._mcp_dispatch(cfg, name, item)[1]) is not None]
+            if not replies:
+                return self.respond_empty(202, name, "mcp")
+            return self.respond(200, replies, name, "mcp")
+        http, payload = self._mcp_dispatch(cfg, name, req)
+        if payload is None:
+            return self.respond_empty(202, name, "mcp")
+        return self.respond(http, payload, name, "mcp")
+
+    def _mcp_dispatch(self, cfg, name, req):
+        if not isinstance(req, dict) or req.get("jsonrpc") != "2.0" or not isinstance(req.get("method"), str):
+            request_id = req.get("id") if isinstance(req, dict) else None
+            if type(request_id) not in (str, int) or isinstance(request_id, bool):
+                request_id = None
+            return self._mcp_error(request_id, -32600, "Invalid Request", http=400)
+        method, params = req["method"], req.get("params", {})
+        if "id" not in req:  # notification; no response body
+            if method.startswith("notifications/") and isinstance(params, dict):
+                return 202, None
+            return self._mcp_error(None, -32600, "Invalid Request", http=400)
+        request_id = req["id"]
+        if type(request_id) not in (str, int) or isinstance(request_id, bool):
+            return self._mcp_error(None, -32600, "Invalid Request", http=400)
+        if not isinstance(params, dict):
+            return self._mcp_error(request_id, -32602, "Invalid params")
+        if method == "initialize":
+            requested = params.get("protocolVersion")
+            version = requested if requested in MCP_PROTOCOLS else MCP_PROTOCOLS[0]
+            return self._mcp_result(request_id, {
+                "protocolVersion": version,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "agent-gateway", "version": "1.0.0"},
+                "instructions": (f"You are external seat {SIGNAL_SEAT}{name}. Poll for pointer signals, "
+                                 "read the referenced canonical material, ack after triage, and emit a "
+                                 "separate result signal. Never put secrets or artifact bodies in signals.")})
+        if method == "ping":
+            return self._mcp_result(request_id, {})
+        if method == "tools/list":
+            return self._mcp_result(request_id, {"tools": self._mcp_tools(cfg)})
+        if method == "tools/call":
+            tool = params.get("name")
+            if not isinstance(tool, str) or tool not in {t["name"] for t in self._mcp_tools(cfg)}:
+                return self._mcp_error(request_id, -32602, "Unknown tool")
+            try:
+                code, out = self._mcp_call(cfg, name, tool, params.get("arguments", {}))
+                text = json.dumps(out, ensure_ascii=False, allow_nan=False)
+            except (ValueError, TypeError, UnicodeEncodeError, RecursionError):
+                return self._mcp_error(request_id, -32602, "Invalid params")
+            return self._mcp_result(request_id, {
+                "content": [{"type": "text", "text": text}],
+                "structuredContent": out,
+                "isError": code != 200})
+        return self._mcp_error(request_id, -32601, "Method not found")
 
     def _upstream(self, method, suffix, query, data, name, scopes, timeout):
         """One proxied call. The seat is ext:<authenticated client name>, never client input."""
@@ -551,7 +804,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise ValueError("object expected")
             data = json.dumps(body, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
-        except (ValueError, UnicodeDecodeError, RecursionError):
+        except (ValueError, UnicodeDecodeError, UnicodeEncodeError, RecursionError):
             return self.respond(400, {"error": "invalid_request"}, name, "jev")
         if len(data) > JEV_MAX_BODY:  # re-encoded size is what upstream checks
             return self.respond(413, {"error": "too_large"}, name, "jev")
