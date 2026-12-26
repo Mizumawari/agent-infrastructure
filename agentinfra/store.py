@@ -629,7 +629,7 @@ class Store:
                     # Duplicate return only inside the short response-loss
                     # window and before expiry; an expired attempt must not
                     # be handed back as if still held.
-                    if live and now - seen["created"] <= lk.REQUEST_ID_WINDOW_S \
+                    if live and 0 <= now - seen["created"] <= lk.REQUEST_ID_WINDOW_S \
                             and now <= row["expires_at"]:
                         return dict(self._lock_view(row, include_attempt=True),
                                     acquired=True, duplicate=True)

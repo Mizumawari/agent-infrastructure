@@ -49,16 +49,16 @@ REQUEST_ID_WINDOW_S = 300
 
 _REPO = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
 _REPO_NUM = re.compile(
-    rf"^(?:(?P<owner>{_REPO})\s*/\s*)?(?P<repo>{_REPO}?)(?:\.git)?\s*#\s*(?P<num>[0-9]+)$")
+    rf"^(?:(?P<owner>{_REPO})\s*/\s*)?(?P<repo>{_REPO}?)(?i:\.git)?\s*#\s*(?P<num>[0-9]+)$")
 _PR_NUM = re.compile(r"^(?:PR|Issue)\s*#?\s*(?P<num>[0-9]+)$", re.I)
 _HASH_NUM = re.compile(r"^#\s*(?P<num>[0-9]+)$")
 _GITHUB_URL = re.compile(
-    rf"^(?:https?://)?(?:www\.)?github\.com/(?P<owner>{_REPO})/(?P<repo>{_REPO}?)(?:\.git)?"
+    rf"^(?:https?://)?(?:www\.)?github\.com/(?P<owner>{_REPO})/(?P<repo>{_REPO}?)(?i:\.git)?"
     rf"/(?:pull|issues)/(?P<num>[0-9]+)(?:[/?#].*)?$", re.I)
 _GITHUB_REPO_URL = re.compile(
-    rf"^(?:https?://)?(?:www\.)?github\.com/(?P<owner>{_REPO})/(?P<repo>{_REPO}?)(?:\.git)?/?$",
+    rf"^(?:https?://)?(?:www\.)?github\.com/(?P<owner>{_REPO})/(?P<repo>{_REPO}?)(?i:\.git)?/?$",
     re.I)
-_SSH_REPO = re.compile(rf"^git@github\.com:(?P<owner>{_REPO})/(?P<repo>{_REPO}?)(?:\.git)?$", re.I)
+_SSH_REPO = re.compile(rf"^git@github\.com:(?P<owner>{_REPO})/(?P<repo>{_REPO}?)(?i:\.git)?$", re.I)
 _SLUG = re.compile(r"^[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*$")
 _SCOPE = re.compile(r"^[a-z0-9]+(?:[._=@,;+-][a-z0-9]+)*$")
 _ATTEMPT = re.compile(r"^[0-9a-f]{32}$")
@@ -81,7 +81,7 @@ def _repo_name(value):
         m = pattern.match(raw)
         if m:
             return m.group("repo").lower()
-    m = re.fullmatch(rf"(?:{_REPO}\s*/\s*)?(?P<repo>{_REPO}?)(?:\.git)?", raw)
+    m = re.fullmatch(rf"(?:{_REPO}\s*/\s*)?(?P<repo>{_REPO}?)(?i:\.git)?", raw)
     if not m:
         raise ValueError("invalid repo")
     return m.group("repo").lower()

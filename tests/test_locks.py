@@ -208,6 +208,8 @@ class AwaiG1G6Counterexamples20261226(unittest.TestCase):
     def test_g2_duplicate_window_and_binding(self):
         body = {"target": "t#1", "action": "verify", "ttl_s": 1000, "request_id": "r1"}
         a = self.store.lock_acquire(body, seat("ext:hello"), now=1000.0)
+        early = self.store.lock_acquire(body, seat("ext:hello"), now=999.0)
+        self.assertFalse(early["acquired"])
         dup = self.store.lock_acquire(body, seat("ext:hello"), now=1100.0)
         self.assertTrue(dup["duplicate"]); self.assertEqual(dup["attempt_id"], a["attempt_id"])
         # worker / ttl differences are conflicts, not silent duplicates.
@@ -226,7 +228,7 @@ class AwaiG1G6Counterexamples20261226(unittest.TestCase):
 
     def test_g3_canonical_closure(self):
         forms = ["bot-workspace#85", "Mizumawari/bot-workspace#85",
-                 "bot-workspace # 85", "bot-workspace.git#85",
+                 "bot-workspace # 85", "bot-workspace.git#85", "bot-workspace.GIT#85",
                  "https://github.com/Mizumawari/bot-workspace/pull/85",
                  "https://github.com/Mizumawari/bot-workspace/issues/85/"]
         self.assertEqual({lk.canonical_target(f) for f in forms}, {"bot-workspace#85"})
